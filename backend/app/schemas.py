@@ -2,6 +2,30 @@ from datetime import date
 from pydantic import BaseModel, ConfigDict
 
 
+class AuthRegister(BaseModel):
+    name: str
+    email: str
+    password: str
+
+
+class AuthLogin(BaseModel):
+    email: str
+    password: str
+
+
+class AuthResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+
+
+class UserResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    name: str
+    email: str
+
+
 class EmployeeCreate(BaseModel):
     first_name: str
     last_name: str

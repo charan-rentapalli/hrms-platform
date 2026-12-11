@@ -1,6 +1,12 @@
 import { useEffect, useState } from 'react'
 import './App.css'
 
+type AuthUser = {
+  id: number
+  name: string
+  email: string
+}
+
 type Employee = {
   id: number
   employee_id: string
@@ -33,11 +39,20 @@ function App() {
   const [search, setSearch] = useState('')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [token, setToken] = useState<string | null>(() => localStorage.getItem('hrms_token'))
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(null)
+  const [authLoading, setAuthLoading] = useState(true)
+  const [authMode, setAuthMode] = useState<'login' | 'register'>('login')
+  const [authForm, setAuthForm] = useState({ name: '', email: '', password: '' })
 
   async function loadEmployees() {
     setLoading(true)
     try {
-      const response = await fetch('/api/employees')
+      const response = await fetch('/api/employees', { headers: authHeaders() })
+      if (response.status === 401) {
+        logout()
+        return
+      }
       if (!response.ok) throw new Error('Could not load employees')
       setEmployees(await response.json())
       setError('')
@@ -48,9 +63,69 @@ function App() {
     }
   }
 
+  function authHeaders(): Record<string, string> {
+    const storedToken = localStorage.getItem('hrms_token')
+    return storedToken ? { Authorization: `Bearer ${storedToken}` } : {}
+  }
+
+  function logout() {
+    localStorage.removeItem('hrms_token')
+    setToken(null)
+    setCurrentUser(null)
+    setEmployees([])
+  }
+
   useEffect(() => {
-    loadEmployees()
+    const storedToken = localStorage.getItem('hrms_token')
+    if (!storedToken) {
+      setAuthLoading(false)
+      setLoading(false)
+      return
+    }
+
+    fetch('/api/auth/me', { headers: { Authorization: `Bearer ${storedToken}` } })
+      .then(async (response) => {
+        if (!response.ok) throw new Error('Session expired')
+        setCurrentUser(await response.json())
+        setToken(storedToken)
+        await loadEmployees()
+      })
+      .catch(() => logout())
+      .finally(() => setAuthLoading(false))
   }, [])
+
+  async function submitAuth(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setError('')
+
+    const endpoint = authMode === 'login' ? '/api/auth/login' : '/api/auth/register'
+    const body = authMode === 'login'
+      ? { email: authForm.email, password: authForm.password }
+      : authForm
+
+    try {
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+      const result = await response.json()
+      if (!response.ok) throw new Error(result.detail || 'Authentication failed')
+
+      localStorage.setItem('hrms_token', result.access_token)
+      setToken(result.access_token)
+
+      const meResponse = await fetch('/api/auth/me', {
+        headers: { Authorization: `Bearer ${result.access_token}` },
+      })
+      if (!meResponse.ok) throw new Error('Could not load your account')
+      setCurrentUser(await meResponse.json())
+      setAuthForm({ name: '', email: '', password: '' })
+      await loadEmployees()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Authentication failed')
+    }
+  }
 
   function openAddForm() {
     setEditingId(null)
@@ -83,7 +158,7 @@ function App() {
     try {
       const response = await fetch(url, {
         method: editingId ? 'PUT' : 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...authHeaders() },
         body: JSON.stringify(form),
       })
 
@@ -107,6 +182,7 @@ function App() {
     try {
       const response = await fetch(`/api/employees/${id}`, {
         method: 'DELETE',
+        headers: authHeaders(),
       })
       if (!response.ok) throw new Error('Unable to delete employee')
       await loadEmployees()
@@ -125,12 +201,50 @@ function App() {
     (employee) => employee.status === 'Active'
   ).length
 
+  if (authLoading) {
+    return <div className="auth-screen"><div className="auth-loader">Loading...</div></div>
+  }
+
+  if (!token || !currentUser) {
+    return (
+      <main className="auth-screen">
+        <section className="auth-panel">
+          <div className="auth-brand"><div className="brand-icon">H</div><span>HRMSAPP</span></div>
+          <h1>{authMode === 'login' ? 'Welcome back' : 'Create your account'}</h1>
+          <p>{authMode === 'login' ? 'Sign in to manage your workforce.' : 'Set up access to the HRMS workspace.'}</p>
+
+          <form className="auth-form" onSubmit={submitAuth}>
+            {authMode === 'register' && (
+              <label>Full name
+                <input required value={authForm.name} onChange={e => setAuthForm({ ...authForm, name: e.target.value })} />
+              </label>
+            )}
+            <label>Email address
+              <input required type="email" autoComplete="email" value={authForm.email} onChange={e => setAuthForm({ ...authForm, email: e.target.value })} />
+            </label>
+            <label>Password
+              <input required type="password" autoComplete={authMode === 'login' ? 'current-password' : 'new-password'} minLength={authMode === 'register' ? 8 : undefined} value={authForm.password} onChange={e => setAuthForm({ ...authForm, password: e.target.value })} />
+            </label>
+            {error && <div className="error-message">{error}</div>}
+            <button className="primary-button auth-submit" type="submit">
+              {authMode === 'login' ? 'Sign in' : 'Create account'}
+            </button>
+          </form>
+
+          <button className="auth-switch" type="button" onClick={() => { setError(''); setAuthMode(authMode === 'login' ? 'register' : 'login') }}>
+            {authMode === 'login' ? 'New to HRMS? Create an account' : 'Already have an account? Sign in'}
+          </button>
+        </section>
+      </main>
+    )
+  }
+
   return (
     <div className="app-shell">
       <aside className="sidebar">
         <div className="brand">
           <div className="brand-icon">H</div>
-          <span>People<span className="brand-light">Flow</span></span>
+          <span>HRMS<span className="brand-light">APP</span></span>
         </div>
 
         <div className="nav-label">WORKSPACE</div>
@@ -141,8 +255,9 @@ function App() {
         <div className="nav-item">▧ <span>Leave management</span></div>
 
         <div className="sidebar-bottom">
-          <div className="avatar">HR</div>
-          <div><strong>HR Administrator</strong><small>Administrator</small></div>
+          <div className="avatar">{currentUser.name.split(' ').map(part => part[0]).join('').slice(0, 2).toUpperCase()}</div>
+          <div><strong>{currentUser.name}</strong><small>Administrator</small></div>
+          <button className="logout-button" type="button" onClick={logout} title="Sign out">↪</button>
         </div>
       </aside>
 
@@ -154,13 +269,13 @@ function App() {
           </div>
           <div className="top-right">
             <span className="today">HR Management System</span>
-            <div className="avatar">HR</div>
+            <div className="avatar">{currentUser.name.split(' ').map(part => part[0]).join('').slice(0, 2).toUpperCase()}</div>
           </div>
         </header>
 
         <section className="welcome">
           <div>
-            <h2>Welcome to PeopleFlow 👋</h2>
+            <h2>Welcome to HRMS 👋</h2>
             <p>Manage your workforce from one place.</p>
           </div>
           <button className="primary-button" onClick={openAddForm}>

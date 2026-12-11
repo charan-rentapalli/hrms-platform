@@ -7,6 +7,12 @@ from sqlalchemy import text
 
 from app.database import engine, Base, get_db
 from app import models, schemas
+from app.auth import (
+    create_access_token,
+    get_current_user,
+    hash_password,
+    verify_password,
+)
 
 # Create database tables
 Base.metadata.create_all(bind=engine)
@@ -17,6 +23,40 @@ app = FastAPI(title="HRMS API")
 @app.get("/")
 def home():
     return {"message": "HRMS API is running"}
+
+
+@app.post("/auth/register", response_model=schemas.AuthResponse)
+def register(user: schemas.AuthRegister, db: Session = Depends(get_db)):
+    existing = db.query(models.User).filter(models.User.email == user.email.lower()).first()
+    if existing:
+        raise HTTPException(status_code=409, detail="An account with this email already exists")
+    if len(user.password) < 8:
+        raise HTTPException(status_code=422, detail="Password must be at least 8 characters")
+
+    new_user = models.User(
+        name=user.name.strip(),
+        email=user.email.strip().lower(),
+        password_hash=hash_password(user.password),
+    )
+    db.add(new_user)
+    db.commit()
+    db.refresh(new_user)
+    return {"access_token": create_access_token(new_user.email)}
+
+
+@app.post("/auth/login", response_model=schemas.AuthResponse)
+def login(credentials: schemas.AuthLogin, db: Session = Depends(get_db)):
+    user = db.query(models.User).filter(
+        models.User.email == credentials.email.strip().lower()
+    ).first()
+    if not user or not verify_password(credentials.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    return {"access_token": create_access_token(user.email)}
+
+
+@app.get("/auth/me", response_model=schemas.UserResponse)
+def get_me(current_user: models.User = Depends(get_current_user)):
+    return current_user
 
 
 @app.get("/db-check")
@@ -30,7 +70,8 @@ def database_check():
 @app.post("/employees", response_model=schemas.EmployeeResponse)
 def create_employee(
     employee: schemas.EmployeeCreate,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
 ):
     new_employee = models.Employee(
         **employee.model_dump(),
@@ -52,13 +93,20 @@ def create_employee(
 
 # Get all employees
 @app.get("/employees", response_model=list[schemas.EmployeeResponse])
-def get_employees(db: Session = Depends(get_db)):
+def get_employees(
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
     return db.query(models.Employee).order_by(models.Employee.id).all()
 
 
 # Get one employee
 @app.get("/employees/{employee_id}", response_model=schemas.EmployeeResponse)
-def get_employee(employee_id: int, db: Session = Depends(get_db)):
+def get_employee(
+    employee_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
     employee = db.query(models.Employee).filter(
         models.Employee.id == employee_id
     ).first()
@@ -74,7 +122,8 @@ def get_employee(employee_id: int, db: Session = Depends(get_db)):
 def update_employee(
     employee_id: int,
     updates: schemas.EmployeeUpdate,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
 ):
     employee = db.query(models.Employee).filter(
         models.Employee.id == employee_id
@@ -97,7 +146,11 @@ def update_employee(
 
 # Delete employee
 @app.delete("/employees/{employee_id}")
-def delete_employee(employee_id: int, db: Session = Depends(get_db)):
+def delete_employee(
+    employee_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
     employee = db.query(models.Employee).filter(
         models.Employee.id == employee_id
     ).first()

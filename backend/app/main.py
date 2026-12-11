@@ -162,3 +162,103 @@ def delete_employee(
     db.commit()
 
     return {"message": "Employee deleted successfully"}
+
+
+# ---------------- DEPARTMENT MANAGEMENT ----------------
+
+@app.post("/departments", response_model=schemas.DepartmentResponse)
+def create_department(department: schemas.DepartmentCreate, db: Session = Depends(get_db)):
+    name = department.name.strip()
+
+    if not name:
+        raise HTTPException(status_code=422, detail="Department name is required")
+
+    existing = db.query(models.Department).filter(
+        models.Department.name == name
+    ).first()
+
+    if existing:
+        raise HTTPException(status_code=409, detail="Department already exists")
+
+    new_department = models.Department(name=name)
+    db.add(new_department)
+    db.commit()
+    db.refresh(new_department)
+
+    return new_department
+
+
+@app.get("/departments", response_model=list[schemas.DepartmentResponse])
+def get_departments(db: Session = Depends(get_db)):
+    return db.query(models.Department).order_by(models.Department.name).all()
+
+
+@app.get("/departments/{department_id}", response_model=schemas.DepartmentResponse)
+def get_department(department_id: int, db: Session = Depends(get_db)):
+    department = db.query(models.Department).filter(
+        models.Department.id == department_id
+    ).first()
+
+    if not department:
+        raise HTTPException(status_code=404, detail="Department not found")
+
+    return department
+
+
+@app.put("/departments/{department_id}", response_model=schemas.DepartmentResponse)
+def update_department(
+    department_id: int,
+    department_data: schemas.DepartmentUpdate,
+    db: Session = Depends(get_db)
+):
+    department = db.query(models.Department).filter(
+        models.Department.id == department_id
+    ).first()
+
+    if not department:
+        raise HTTPException(status_code=404, detail="Department not found")
+
+    if department_data.name is not None:
+        name = department_data.name.strip()
+
+        if not name:
+            raise HTTPException(status_code=422, detail="Department name is required")
+
+        duplicate = db.query(models.Department).filter(
+            models.Department.name == name,
+            models.Department.id != department_id
+        ).first()
+
+        if duplicate:
+            raise HTTPException(status_code=409, detail="Department already exists")
+
+        department.name = name
+
+    db.commit()
+    db.refresh(department)
+    return department
+
+
+@app.delete("/departments/{department_id}")
+def delete_department(department_id: int, db: Session = Depends(get_db)):
+    department = db.query(models.Department).filter(
+        models.Department.id == department_id
+    ).first()
+
+    if not department:
+        raise HTTPException(status_code=404, detail="Department not found")
+
+    assigned_employees = db.query(models.Employee).filter(
+        models.Employee.department_id == department_id
+    ).count()
+
+    if assigned_employees > 0:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot delete department. {assigned_employees} employee(s) are assigned to it."
+        )
+
+    db.delete(department)
+    db.commit()
+
+    return {"message": "Department deleted successfully"}

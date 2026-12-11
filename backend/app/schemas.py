@@ -69,3 +69,18 @@ class EmployeeResponse(BaseModel):
     joining_date: date | None
     employment_type: str | None
     status: str
+
+
+class DepartmentCreate(BaseModel):
+    name: str
+
+
+class DepartmentUpdate(BaseModel):
+    name: str | None = None
+
+
+class DepartmentResponse(BaseModel):
+    id: int
+    name: str
+
+    model_config = ConfigDict(from_attributes=True)

@@ -16,6 +16,7 @@ class User(Base):
     name = Column(String(100), nullable=False)
     email = Column(String(150), unique=True, nullable=False, index=True)
     password_hash = Column(String(255), nullable=False)
+    role = Column(String(20), nullable=False, default="employee")
 
 
 class Employee(Base):
@@ -23,6 +24,7 @@ class Employee(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     employee_id = Column(String(20), unique=True, nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id"), unique=True, nullable=True)
 
     first_name = Column(String(100), nullable=False)
     last_name = Column(String(100), nullable=False)

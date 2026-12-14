@@ -18,6 +18,15 @@ from app.auth import (
 Base.metadata.create_all(bind=engine)
 
 app = FastAPI(title="HRMS API")
+def require_admin(
+    current_user: models.User = Depends(get_current_user),
+):
+    if current_user.role.lower() != "admin":
+        raise HTTPException(
+            status_code=403,
+            detail="HR Admin access required",
+        )
+    return current_user
 
 
 @app.get("/")
@@ -41,7 +50,10 @@ def register(user: schemas.AuthRegister, db: Session = Depends(get_db)):
     db.add(new_user)
     db.commit()
     db.refresh(new_user)
-    return {"access_token": create_access_token(new_user.email)}
+    return {
+    "access_token": create_access_token(new_user.email),
+    "role": new_user.role
+}
 
 
 @app.post("/auth/login", response_model=schemas.AuthResponse)
@@ -51,7 +63,10 @@ def login(credentials: schemas.AuthLogin, db: Session = Depends(get_db)):
     ).first()
     if not user or not verify_password(credentials.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Invalid email or password")
-    return {"access_token": create_access_token(user.email)}
+    return {
+    "access_token": create_access_token(user.email),
+    "role": user.role
+}
 
 
 @app.get("/auth/me", response_model=schemas.UserResponse)
@@ -71,7 +86,7 @@ def database_check():
 def create_employee(
     employee: schemas.EmployeeCreate,
     db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_user),
+    current_user: models.User = Depends(require_admin),
 ):
     new_employee = models.Employee(
         **employee.model_dump(),
@@ -95,7 +110,7 @@ def create_employee(
 @app.get("/employees", response_model=list[schemas.EmployeeResponse])
 def get_employees(
     db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_user),
+    current_user: models.User = Depends(require_admin),
 ):
     return db.query(models.Employee).order_by(models.Employee.id).all()
 
@@ -105,7 +120,7 @@ def get_employees(
 def get_employee(
     employee_id: int,
     db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_user),
+    current_user: models.User = Depends(require_admin),
 ):
     employee = db.query(models.Employee).filter(
         models.Employee.id == employee_id
@@ -123,7 +138,7 @@ def update_employee(
     employee_id: int,
     updates: schemas.EmployeeUpdate,
     db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_user),
+    current_user: models.User = Depends(require_admin),
 ):
     employee = db.query(models.Employee).filter(
         models.Employee.id == employee_id
@@ -149,7 +164,7 @@ def update_employee(
 def delete_employee(
     employee_id: int,
     db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_user),
+    current_user: models.User = Depends(require_admin),
 ):
     employee = db.query(models.Employee).filter(
         models.Employee.id == employee_id
@@ -167,7 +182,7 @@ def delete_employee(
 # ---------------- DEPARTMENT MANAGEMENT ----------------
 
 @app.post("/departments", response_model=schemas.DepartmentResponse)
-def create_department(department: schemas.DepartmentCreate, db: Session = Depends(get_db)):
+def create_department(department: schemas.DepartmentCreate, db: Session = Depends(get_db),current_user: models.User = Depends(require_admin)):
     name = department.name.strip()
 
     if not name:
@@ -209,7 +224,8 @@ def get_department(department_id: int, db: Session = Depends(get_db)):
 def update_department(
     department_id: int,
     department_data: schemas.DepartmentUpdate,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_admin)
 ):
     department = db.query(models.Department).filter(
         models.Department.id == department_id
@@ -240,7 +256,7 @@ def update_department(
 
 
 @app.delete("/departments/{department_id}")
-def delete_department(department_id: int, db: Session = Depends(get_db)):
+def delete_department(department_id: int, db: Session = Depends(get_db),current_user: models.User = Depends(require_admin)):
     department = db.query(models.Department).filter(
         models.Department.id == department_id
     ).first()

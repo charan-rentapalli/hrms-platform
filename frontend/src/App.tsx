@@ -15,6 +15,8 @@ type Employee = {
   last_name: string;
   email: string;
   phone?: string | null;
+  date_of_birth?: string | null;
+  gender?: string | null;
   designation?: string | null;
   department_id?: number | null;
   joining_date?: string | null;
@@ -39,6 +41,12 @@ const emptyForm = {
 
 function App() {
   const [employees, setEmployees] = useState<Employee[]>([]);
+  const [myProfile, setMyProfile] = useState<Employee | null>(null);
+  const [profileForm, setProfileForm] = useState({
+  phone: "",
+  date_of_birth: "",
+  gender: "",
+});
   const [departments, setDepartments] = useState<Department[]>([]);
   const [activePage, setActivePage] = useState("dashboard");
   const [departmentForm, setDepartmentForm] = useState("");
@@ -63,6 +71,60 @@ function App() {
     email: "",
     password: "",
   });
+  async function loadMyProfile() {
+  setLoading(true);
+  try {
+    const response = await fetch("/api/employees/me", {
+      headers: authHeaders(),
+    });
+
+    if (response.status === 401) {
+      logout();
+      return;
+    }
+    if (!response.ok) {
+      throw new Error("Your employee profile is not linked to your account.");
+    }
+
+    const profile: Employee = await response.json();
+    setMyProfile(profile);
+    setProfileForm({
+      phone: profile.phone || "",
+      date_of_birth: profile.date_of_birth || "",
+      gender: profile.gender || "",
+    });
+    await loadDepartments();
+  } catch (err) {
+    setError(err instanceof Error ? err.message : "Could not load profile");
+  } finally {
+    setLoading(false);
+  }
+}
+  async function saveMyProfile(event: React.FormEvent<HTMLFormElement>) {
+  event.preventDefault();
+  setError("");
+
+  try {
+    const response = await fetch("/api/employees/me", {
+      method: "PUT",
+      headers: {
+        ...authHeaders(),
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(profileForm),
+    });
+
+    const result = await response.json();
+    if (!response.ok) {
+      throw new Error(result.detail || "Could not update profile");
+    }
+
+    setMyProfile(result);
+    setError("Profile updated successfully.");
+  } catch (err) {
+    setError(err instanceof Error ? err.message : "Update failed");
+  }
+}
 
   async function loadEmployees() {
     setLoading(true);
@@ -85,6 +147,38 @@ function App() {
       setLoading(false);
     }
   }
+
+async function linkEmployeeAccount(employeeId: number) {
+  const confirmed = window.confirm(
+    "Link the registered login account matching this employee's email?"
+  );
+
+  if (!confirmed) return;
+
+  try {
+    const response = await fetch(
+      `/api/employees/${employeeId}/link-account`,
+      {
+        method: "POST",
+        headers: authHeaders(),
+      }
+    );
+
+    const result = await response.json();
+
+    if (!response.ok) {
+      throw new Error(result.detail || "Could not link account");
+    }
+
+    setError("Employee account linked successfully.");
+    await loadEmployees();
+  } catch (err) {
+    setError(
+      err instanceof Error ? err.message : "Account linking failed"
+    );
+  }
+}
+
   async function loadDepartments() {
     try {
       const response = await fetch("/api/departments", {
@@ -175,26 +269,33 @@ function App() {
   }
 
   useEffect(() => {
-    const storedToken = localStorage.getItem("hrms_token");
-    if (!storedToken) {
-      setAuthLoading(false);
-      setLoading(false);
-      return;
-    }
+  const storedToken = localStorage.getItem("hrms_token");
 
-    fetch("/api/auth/me", {
-      headers: { Authorization: `Bearer ${storedToken}` },
-    })
-      .then(async (response) => {
-        if (!response.ok) throw new Error("Session expired");
-        setCurrentUser(await response.json());
-        setToken(storedToken);
+  if (!storedToken) {
+    setAuthLoading(false);
+    setLoading(false);
+    return;
+  }
+
+  fetch("/api/auth/me", {
+    headers: { Authorization: `Bearer ${storedToken}` },
+  })
+    .then(async (response) => {
+      if (!response.ok) throw new Error("Session expired");
+
+      const user: AuthUser = await response.json();
+      setCurrentUser(user);
+      setToken(storedToken);
+
+      if (user.role.toLowerCase() === "admin") {
         await loadEmployees();
-      })
-      .catch(() => logout())
-      .finally(() => setAuthLoading(false));
-  }, []);
-
+      } else {
+        await loadMyProfile();
+      }
+    })
+    .catch(() => logout())
+    .finally(() => setAuthLoading(false));
+}, []);
   async function submitAuth(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setError("");
@@ -223,9 +324,15 @@ function App() {
         headers: { Authorization: `Bearer ${result.access_token}` },
       });
       if (!meResponse.ok) throw new Error("Could not load your account");
-      setCurrentUser(await meResponse.json());
-      setAuthForm({ name: "", email: "", password: "" });
-      await loadEmployees();
+      const user: AuthUser = await meResponse.json();
+setCurrentUser(user);
+setAuthForm({ name: "", email: "", password: "" });
+
+if (user.role.toLowerCase() === "admin") {
+  await loadEmployees();
+} else {
+  await loadMyProfile();
+}
     } catch (err) {
       setError(err instanceof Error ? err.message : "Authentication failed");
     }
@@ -398,7 +505,118 @@ function App() {
       </main>
     );
   }
+if (currentUser.role.toLowerCase() !== "admin") {
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
+        <div className="brand">
+          <div className="brand-icon">H</div>
+          <span>HRMSAPP</span>
+        </div>
 
+        <div className="nav-label">EMPLOYEE WORKSPACE</div>
+        <div className="nav-item selected">♙ <span>My Profile</span></div>
+
+        <div className="sidebar-bottom">
+          <div className="avatar">
+            {currentUser.name.slice(0, 2).toUpperCase()}
+          </div>
+          <div>
+            <strong>{currentUser.name}</strong>
+            <small>Employee</small>
+          </div>
+          <button className="logout-button" onClick={logout}>↪</button>
+        </div>
+      </aside>
+
+      <main className="main-content">
+        <header className="topbar">
+          <div>
+            <span className="breadcrumb">Employee Workspace</span>
+            <h1>My Profile</h1>
+          </div>
+        </header>
+
+        {loading ? (
+          <p>Loading profile...</p>
+        ) : myProfile ? (
+          <>
+            <section className="welcome">
+              <div>
+                <h2>Welcome, {myProfile.first_name}!</h2>
+                <p>View your employment information and update personal details.</p>
+              </div>
+            </section>
+
+            <section className="employee-panel">
+              <h2>Employment Details</h2>
+              <p>Employee ID: {myProfile.employee_id}</p>
+              <p>Name: {myProfile.first_name} {myProfile.last_name}</p>
+              <p>Email: {myProfile.email}</p>
+              <p>
+                Department: {
+                  departments.find(d => d.id === myProfile.department_id)?.name || "Not assigned"
+                }
+              </p>
+              <p>Designation: {myProfile.designation || "Not assigned"}</p>
+              <p>Joining Date: {myProfile.joining_date || "Not available"}</p>
+              <p>Employment Type: {myProfile.employment_type || "Not available"}</p>
+              <p>Status: {myProfile.status}</p>
+            </section>
+
+            <section className="employee-panel">
+              <h2>Update Personal Information</h2>
+              <form className="employee-form" onSubmit={saveMyProfile}>
+                <label>
+                  Phone Number
+                  <input
+                    value={profileForm.phone}
+                    onChange={e => setProfileForm({
+                      ...profileForm, phone: e.target.value
+                    })}
+                  />
+                </label>
+
+                <label>
+                  Date of Birth
+                  <input
+                    type="date"
+                    value={profileForm.date_of_birth}
+                    onChange={e => setProfileForm({
+                      ...profileForm, date_of_birth: e.target.value
+                    })}
+                  />
+                </label>
+
+                <label>
+                  Gender
+                  <select
+                    value={profileForm.gender}
+                    onChange={e => setProfileForm({
+                      ...profileForm, gender: e.target.value
+                    })}
+                  >
+                    <option value="">Select</option>
+                    <option value="Male">Male</option>
+                    <option value="Female">Female</option>
+                    <option value="Other">Other</option>
+                  </select>
+                </label>
+
+                {error && <p>{error}</p>}
+                <button className="primary-button" type="submit">
+                  Save Changes
+                </button>
+              </form>
+            </section>
+          </>
+        ) : (
+          <p>{error || "Employee profile not found. Contact HR."}</p>
+        )}
+      </main>
+    </div>
+  );
+}
   return (
     <div className="app-shell">
       <aside className="sidebar">
@@ -410,6 +628,8 @@ function App() {
         </div>
 
         <div className="nav-label">WORKSPACE</div>
+        {currentUser.role.toLowerCase() === "admin" && (
+  <>
         <div
           className={`nav-item ${activePage === "dashboard" ? "selected" : ""}`}
           onClick={() => setActivePage("dashboard")}
@@ -439,6 +659,8 @@ function App() {
         <div className="nav-item">
           ▧ <span>Leave management</span>
         </div>
+          </>
+)}
 
         <div className="sidebar-bottom">
           <div className="avatar">
@@ -451,7 +673,7 @@ function App() {
           </div>
           <div>
             <strong>{currentUser.name}</strong>
-            <small>Administrator</small>
+            <small>{currentUser.role === "admin" ? "HR Admin" : "Employee"}</small>
           </div>
           <button
             className="logout-button"
@@ -715,6 +937,11 @@ function App() {
                                 className="delete-action"
                                 onClick={() => deleteEmployee(employee.id)}
                               >
+                                <button
+  onClick={() => linkEmployeeAccount(employee.id)}
+>
+  Link Account
+</button>
                                 Delete
                               </button>
                             </div>

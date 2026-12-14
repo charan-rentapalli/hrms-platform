@@ -1,3 +1,6 @@
+from dotenv import load_dotenv
+
+load_dotenv()
 from uuid import uuid4
 
 from fastapi import FastAPI, Depends, HTTPException

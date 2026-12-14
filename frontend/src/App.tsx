@@ -30,6 +30,7 @@ const emptyForm = {
   last_name: "",
   email: "",
   phone: "",
+  department_id: "",
   designation: "",
   joining_date: "",
   employment_type: "Full-time",
@@ -230,25 +231,29 @@ function App() {
   }
 
   function openAddForm() {
+    loadDepartments();
     setEditingId(null);
     setForm(emptyForm);
     setShowForm(true);
   }
 
   function openEditForm(employee: Employee) {
+    loadDepartments();
     setEditingId(employee.id);
     setForm({
       first_name: employee.first_name,
       last_name: employee.last_name,
       email: employee.email,
       phone: employee.phone || "",
+      department_id: employee.department_id
+        ? String(employee.department_id)
+        : "",
       designation: employee.designation || "",
       joining_date: employee.joining_date || "",
       employment_type: employee.employment_type || "Full-time",
     });
     setShowForm(true);
   }
-
   async function saveEmployee(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setError("");
@@ -259,7 +264,10 @@ function App() {
       const response = await fetch(url, {
         method: editingId ? "PUT" : "POST",
         headers: { "Content-Type": "application/json", ...authHeaders() },
-        body: JSON.stringify(form),
+        body: JSON.stringify({
+          ...form,
+          department_id: form.department_id ? Number(form.department_id) : null,
+        }),
       });
 
       if (!response.ok) {
@@ -662,6 +670,7 @@ function App() {
                         <th>EMPLOYEE</th>
                         <th>EMPLOYEE ID</th>
                         <th>DESIGNATION</th>
+                        <th>DEPARTMENT</th>
                         <th>JOINING DATE</th>
                         <th>STATUS</th>
                         <th>ACTIONS</th>
@@ -686,6 +695,12 @@ function App() {
                           </td>
                           <td>{employee.employee_id}</td>
                           <td>{employee.designation || "—"}</td>
+                          <td>
+                            {departments.find(
+                              (department) =>
+                                department.id === employee.department_id,
+                            )?.name || "—"}
+                          </td>
                           <td>{employee.joining_date || "—"}</td>
                           <td>
                             <span className="status">{employee.status}</span>
@@ -770,6 +785,22 @@ function App() {
                   value={form.phone}
                   onChange={(e) => setForm({ ...form, phone: e.target.value })}
                 />
+              </label>
+              <label>
+                Department
+                <select
+                  value={form.department_id}
+                  onChange={(e) =>
+                    setForm({ ...form, department_id: e.target.value })
+                  }
+                >
+                  <option value="">Select department</option>
+                  {departments.map((department) => (
+                    <option key={department.id} value={department.id}>
+                      {department.name}
+                    </option>
+                  ))}
+                </select>
               </label>
               <label>
                 Designation

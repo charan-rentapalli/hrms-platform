@@ -54,6 +54,11 @@ class EmployeeUpdate(BaseModel):
     employment_type: str | None = None
     status: str | None = None
 
+class EmployeeSelfUpdate(BaseModel):
+    phone: str | None = None
+    date_of_birth: date | None = None
+    gender: str | None = None
+
 
 class EmployeeResponse(BaseModel):
     model_config = ConfigDict(from_attributes=True)

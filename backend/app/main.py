@@ -114,6 +114,61 @@ def get_employees(
 ):
     return db.query(models.Employee).order_by(models.Employee.id).all()
 
+# Get logged-in employee's own profile
+@app.get("/employees/me", response_model=schemas.EmployeeResponse)
+def get_my_employee_profile(
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    if current_user.role.lower() != "employee":
+        raise HTTPException(
+            status_code=403,
+            detail="Employee access required"
+        )
+
+    employee = db.query(models.Employee).filter(
+        models.Employee.user_id == current_user.id
+    ).first()
+
+    if not employee:
+        raise HTTPException(
+            status_code=404,
+            detail="No employee record linked to this account"
+        )
+
+    return employee    
+
+# Update logged-in employee's own profile
+@app.put("/employees/me", response_model=schemas.EmployeeResponse)
+def update_my_employee_profile(
+    updates: schemas.EmployeeSelfUpdate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    if current_user.role.lower() != "employee":
+        raise HTTPException(
+            status_code=403,
+            detail="Employee access required"
+        )
+
+    employee = db.query(models.Employee).filter(
+        models.Employee.user_id == current_user.id
+    ).first()
+
+    if not employee:
+        raise HTTPException(
+            status_code=404,
+            detail="No employee record linked to this account"
+        )
+
+    for key, value in updates.model_dump(exclude_unset=True).items():
+        setattr(employee, key, value)
+
+    db.commit()
+    db.refresh(employee)
+
+    return employee
+
 
 # Get one employee
 @app.get("/employees/{employee_id}", response_model=schemas.EmployeeResponse)
@@ -130,6 +185,69 @@ def get_employee(
         raise HTTPException(status_code=404, detail="Employee not found")
 
     return employee
+    # Link employee to login account
+@app.post("/employees/{employee_id}/link-account")
+def link_employee_account(
+    employee_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_admin),
+):
+    employee = db.query(models.Employee).filter(
+        models.Employee.id == employee_id
+    ).first()
+
+    if not employee:
+        raise HTTPException(status_code=404, detail="Employee not found")
+
+    if employee.user_id is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="Employee already has a login account"
+        )
+
+    users = db.query(models.User).all()
+
+    user = next(
+        (
+            u for u in users
+            if u.email.strip().lower() == employee.email.strip().lower()
+        ),
+        None
+    )
+
+    if not user:
+        raise HTTPException(
+            status_code=404,
+            detail="No registered account found with matching email"
+        )
+
+    if user.role.lower() != "employee":
+        raise HTTPException(
+            status_code=403,
+            detail="Only employee accounts can be linked"
+        )
+
+    existing_link = db.query(models.Employee).filter(
+        models.Employee.user_id == user.id
+    ).first()
+
+    if existing_link:
+        raise HTTPException(
+            status_code=409,
+            detail="This account is already linked to another employee"
+        )
+
+    employee.user_id = user.id
+
+    try:
+        db.commit()
+        return {"message": "Employee account linked successfully"}
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Account is already linked to another employee"
+        )
 
 
 # Update employee
@@ -204,12 +322,19 @@ def create_department(department: schemas.DepartmentCreate, db: Session = Depend
 
 
 @app.get("/departments", response_model=list[schemas.DepartmentResponse])
-def get_departments(db: Session = Depends(get_db)):
+def get_departments(
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
     return db.query(models.Department).order_by(models.Department.name).all()
 
 
 @app.get("/departments/{department_id}", response_model=schemas.DepartmentResponse)
-def get_department(department_id: int, db: Session = Depends(get_db)):
+def get_department(
+    department_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
     department = db.query(models.Department).filter(
         models.Department.id == department_id
     ).first()

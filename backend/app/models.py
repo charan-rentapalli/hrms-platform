@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Date, DateTime, Boolean, ForeignKey
+from sqlalchemy import Column, Integer, String, Date, DateTime, Boolean, ForeignKey, UniqueConstraint
 from datetime import datetime
 from app.database import Base
 
@@ -82,3 +82,16 @@ class LeaveApplication(Base):
     status = Column(String(20), default="Pending")
     applied_at = Column(DateTime, default=datetime.utcnow)
 
+
+class Attendance(Base):
+    __tablename__ = "attendance"
+    __table_args__ = (
+        UniqueConstraint("employee_id", "work_date", name="uq_attendance_employee_date"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    employee_id = Column(Integer, ForeignKey("employees.id"), nullable=False, index=True)
+    work_date = Column(Date, nullable=False, index=True)
+    check_in = Column(DateTime, nullable=False)
+    check_out = Column(DateTime, nullable=True)
+    work_mode = Column(String(20), nullable=False, default="Office")

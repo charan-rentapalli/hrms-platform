@@ -4,6 +4,8 @@ import LeaveApply from "./pages/employee/LeaveApply";
 import MyLeaves from "./pages/employee/MyLeaves";
 import LeaveReview from "./pages/teamlead/LeaveReview";
 import LeaveApprovals from "./pages/admin/LeaveApprovals";
+import Attendance from "./pages/employee/Attendance";
+import AttendanceOverview from "./pages/admin/AttendanceOverview";
 import { getLeaveReviewQueue } from "./services/LeaveApi";
 
 type AuthUser = {
@@ -555,6 +557,13 @@ if (currentUser.role.toLowerCase() !== "admin") {
   📅 <span>My Leave History</span>
 </div>
 
+<div
+  className={`nav-item ${activePage === "attendance" ? "selected" : ""}`}
+  onClick={() => setActivePage("attendance")}
+>
+  ◷ <span>Attendance</span>
+</div>
+
 {canReviewLeaves && (
   <div
     className={`nav-item ${activePage === "team-lead-reviews" ? "selected" : ""}`}
@@ -577,7 +586,9 @@ if (currentUser.role.toLowerCase() !== "admin") {
       </aside>
 
       <main className="main-content">
-  {activePage === "apply-leave" ? (
+  {activePage === "attendance" ? (
+    <Attendance token={token!} />
+  ) : activePage === "apply-leave" ? (
     <LeaveApply token={token!} />
   ) : activePage === "my-leaves" ? (
     <MyLeaves token={token!} />
@@ -700,7 +711,10 @@ if (currentUser.role.toLowerCase() !== "admin") {
         >
           ▤ <span>Departments</span>
         </div>
-        <div className="nav-item">
+        <div
+          className={`nav-item ${activePage === "attendance" ? "selected" : ""}`}
+          onClick={() => setActivePage("attendance")}
+        >
           ◷ <span>Attendance</span>
         </div>
         <div
@@ -737,7 +751,9 @@ if (currentUser.role.toLowerCase() !== "admin") {
       </aside>
 
       <main className="main-content">
-        {activePage === "leave-approvals" ? (
+        {activePage === "attendance" ? (
+  <AttendanceOverview token={token!} />
+) : activePage === "leave-approvals" ? (
   <LeaveApprovals token={token!} />
 ) : activePage === "departments" ? (
           <section className="content-section">

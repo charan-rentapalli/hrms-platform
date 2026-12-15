@@ -10,6 +10,7 @@ from sqlalchemy import text
 
 from app.database import engine, Base, get_db
 from app import models, schemas
+from app.attendance import router as attendance_router
 from app.auth import (
     create_access_token,
     get_current_user,
@@ -21,6 +22,7 @@ from app.auth import (
 Base.metadata.create_all(bind=engine)
 
 app = FastAPI(title="HRMS API")
+app.include_router(attendance_router)
 def require_admin(
     current_user: models.User = Depends(get_current_user),
 ):

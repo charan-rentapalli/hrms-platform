@@ -1,0 +1,903 @@
+diff --git a/backend/.env.example b/backend/.env.example
+index 810ad68..1f735cb 100644
+--- a/backend/.env.example
++++ b/backend/.env.example
+@@ -4,3 +4,6 @@ DATABASE_URL=sqlite:///./hrms.db
+ # Required. Generate one with:
+ #   python -c "import secrets; print(secrets.token_hex(32))"
+ AUTH_SECRET=
++
++# Company timezone used for attendance dates and times
++APP_TIMEZONE=Asia/Kolkata
+diff --git a/backend/app/attendance.py b/backend/app/attendance.py
+new file mode 100644
+index 0000000..db4e4be
+--- /dev/null
++++ b/backend/app/attendance.py
+@@ -0,0 +1,284 @@
++import os
++import re
++from calendar import monthrange
++from datetime import date, datetime
++from zoneinfo import ZoneInfo
++
++from fastapi import APIRouter, Depends, HTTPException, Query
++from pydantic import BaseModel
++from sqlalchemy.orm import Session
++
++from app import models
++from app.auth import get_current_user
++from app.database import get_db
++
++router = APIRouter(prefix="/attendance", tags=["Attendance"])
++
++TZ = ZoneInfo(os.getenv("APP_TIMEZONE", "Asia/Kolkata"))
++WORK_MODES = {"Office", "WFH"}
++
++
++class CheckInRequest(BaseModel):
++    work_mode: str = "Office"
++
++
++def now_local() -> datetime:
++    """Current company-local time, stored as a naive datetime."""
++    return datetime.now(TZ).replace(tzinfo=None)
++
++
++def require_admin(current_user: models.User = Depends(get_current_user)):
++    if current_user.role.lower() != "admin":
++        raise HTTPException(status_code=403, detail="HR Admin access required")
++    return current_user
++
++
++def get_my_employee(db: Session, user: models.User) -> models.Employee:
++    employee = (
++        db.query(models.Employee).filter(models.Employee.user_id == user.id).first()
++    )
++    if not employee:
++        raise HTTPException(
++            status_code=404, detail="No employee record linked to this account"
++        )
++    return employee
++
++
++def parse_month(month: str | None) -> tuple[date, date]:
++    if month is None:
++        today = now_local().date()
++        month = f"{today.year:04d}-{today.month:02d}"
++    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month):
++        raise HTTPException(status_code=422, detail="Month must be in YYYY-MM format")
++    year, mon = int(month[:4]), int(month[5:])
++    return date(year, mon, 1), date(year, mon, monthrange(year, mon)[1])
++
++
++def hours_between(record: models.Attendance) -> float | None:
++    if record.check_out is None:
++        return None
++    seconds = (record.check_out - record.check_in).total_seconds()
++    return round(max(seconds, 0) / 3600, 2)
++
++
++def serialize(record: models.Attendance | None):
++    if record is None:
++        return None
++    return {
++        "id": record.id,
++        "employee_id": record.employee_id,
++        "work_date": record.work_date,
++        "check_in": record.check_in,
++        "check_out": record.check_out,
++        "work_mode": record.work_mode,
++        "hours_worked": hours_between(record),
++    }
++
++
++def todays_record(db: Session, employee_id: int) -> models.Attendance | None:
++    return (
++        db.query(models.Attendance)
++        .filter(
++            models.Attendance.employee_id == employee_id,
++            models.Attendance.work_date == now_local().date(),
++        )
++        .first()
++    )
++
++
++# ---------------- EMPLOYEE ----------------
++
++@router.post("/check-in")
++def check_in(
++    body: CheckInRequest,
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(get_current_user),
++):
++    employee = get_my_employee(db, current_user)
++
++    if body.work_mode not in WORK_MODES:
++        raise HTTPException(status_code=422, detail="Work mode must be Office or WFH")
++    if todays_record(db, employee.id):
++        raise HTTPException(status_code=409, detail="You have already checked in today")
++
++    now = now_local()
++    record = models.Attendance(
++        employee_id=employee.id,
++        work_date=now.date(),
++        check_in=now,
++        work_mode=body.work_mode,
++    )
++    db.add(record)
++    db.commit()
++    db.refresh(record)
++    return serialize(record)
++
++
++@router.post("/check-out")
++def check_out(
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(get_current_user),
++):
++    employee = get_my_employee(db, current_user)
++    record = todays_record(db, employee.id)
++
++    if not record:
++        raise HTTPException(status_code=409, detail="You have not checked in today")
++    if record.check_out is not None:
++        raise HTTPException(status_code=409, detail="You have already checked out today")
++
++    record.check_out = now_local()
++    db.commit()
++    db.refresh(record)
++    return serialize(record)
++
++
++@router.get("/today")
++def get_today(
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(get_current_user),
++):
++    employee = get_my_employee(db, current_user)
++    return serialize(todays_record(db, employee.id))
++
++
++@router.get("/me")
++def get_my_attendance(
++    month: str | None = Query(default=None, description="YYYY-MM"),
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(get_current_user),
++):
++    employee = get_my_employee(db, current_user)
++    start, end = parse_month(month)
++
++    records = (
++        db.query(models.Attendance)
++        .filter(
++            models.Attendance.employee_id == employee.id,
++            models.Attendance.work_date >= start,
++            models.Attendance.work_date <= end,
++        )
++        .order_by(models.Attendance.work_date.desc())
++        .all()
++    )
++
++    today = now_local().date()
++    return {
++        "month": f"{start.year:04d}-{start.month:02d}",
++        "summary": {
++            "days_present": len(records),
++            "wfh_days": sum(1 for r in records if r.work_mode == "WFH"),
++            "total_hours": round(sum(hours_between(r) or 0 for r in records), 2),
++            # Days with a check-in but no check-out (today is excluded, still in progress)
++            "missed_checkouts": sum(
++                1 for r in records if r.check_out is None and r.work_date < today
++            ),
++        },
++        "records": [serialize(r) for r in records],
++    }
++
++
++# ---------------- HR ADMIN ----------------
++
++@router.get("/daily")
++def get_daily_attendance(
++    day: date | None = Query(default=None, description="YYYY-MM-DD"),
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(require_admin),
++):
++    day = day or now_local().date()
++
++    employees = (
++        db.query(models.Employee)
++        .filter(models.Employee.status == "Active")
++        .order_by(models.Employee.employee_id)
++        .all()
++    )
++    records = {
++        r.employee_id: r
++        for r in db.query(models.Attendance).filter(models.Attendance.work_date == day)
++    }
++    on_leave = {
++        a.employee_id
++        for a in db.query(models.LeaveApplication).filter(
++            models.LeaveApplication.status == "Approved",
++            models.LeaveApplication.start_date <= day,
++            models.LeaveApplication.end_date >= day,
++        )
++    }
++
++    rows = []
++    for emp in employees:
++        record = records.get(emp.id)
++        if record:
++            status = "Present"
++        elif emp.id in on_leave:
++            status = "On Leave"
++        else:
++            status = "Absent"
++        rows.append(
++            {
++                "employee_id": emp.id,
++                "employee_code": emp.employee_id,
++                "name": f"{emp.first_name} {emp.last_name}",
++                "status": status,
++                "check_in": record.check_in if record else None,
++                "check_out": record.check_out if record else None,
++                "work_mode": record.work_mode if record else None,
++                "hours_worked": hours_between(record) if record else None,
++            }
++        )
++
++    return {
++        "date": day,
++        "totals": {
++            "present": sum(1 for r in rows if r["status"] == "Present"),
++            "on_leave": sum(1 for r in rows if r["status"] == "On Leave"),
++            "absent": sum(1 for r in rows if r["status"] == "Absent"),
++        },
++        "rows": rows,
++    }
++
++
++@router.get("/summary")
++def get_monthly_summary(
++    month: str | None = Query(default=None, description="YYYY-MM"),
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(require_admin),
++):
++    start, end = parse_month(month)
++
++    employees = (
++        db.query(models.Employee)
++        .filter(models.Employee.status == "Active")
++        .order_by(models.Employee.employee_id)
++        .all()
++    )
++    records = (
++        db.query(models.Attendance)
++        .filter(
++            models.Attendance.work_date >= start,
++            models.Attendance.work_date <= end,
++        )
++        .all()
++    )
++
++    by_employee: dict[int, list[models.Attendance]] = {}
++    for r in records:
++        by_employee.setdefault(r.employee_id, []).append(r)
++
++    rows = []
++    for emp in employees:
++        mine = by_employee.get(emp.id, [])
++        rows.append(
++            {
++                "employee_id": emp.id,
++                "employee_code": emp.employee_id,
++                "name": f"{emp.first_name} {emp.last_name}",
++                "days_present": len(mine),
++                "wfh_days": sum(1 for r in mine if r.work_mode == "WFH"),
++                "total_hours": round(sum(hours_between(r) or 0 for r in mine), 2),
++            }
++        )
++
++    return {"month": f"{start.year:04d}-{start.month:02d}", "rows": rows}
+diff --git a/backend/app/main.py b/backend/app/main.py
+index 653cd06..377e3d3 100644
+--- a/backend/app/main.py
++++ b/backend/app/main.py
+@@ -10,6 +10,7 @@ from sqlalchemy import text
+ 
+ from app.database import engine, Base, get_db
+ from app import models, schemas
++from app.attendance import router as attendance_router
+ from app.auth import (
+     create_access_token,
+     get_current_user,
+@@ -21,6 +22,7 @@ from app.auth import (
+ Base.metadata.create_all(bind=engine)
+ 
+ app = FastAPI(title="HRMS API")
++app.include_router(attendance_router)
+ def require_admin(
+     current_user: models.User = Depends(get_current_user),
+ ):
+diff --git a/backend/app/models.py b/backend/app/models.py
+index 84bffb0..a121360 100644
+--- a/backend/app/models.py
++++ b/backend/app/models.py
+@@ -1,4 +1,4 @@
+-from sqlalchemy import Column, Integer, String, Date, DateTime, Boolean, ForeignKey
++from sqlalchemy import Column, Integer, String, Date, DateTime, Boolean, ForeignKey, UniqueConstraint
+ from datetime import datetime
+ from app.database import Base
+ 
+@@ -82,3 +82,16 @@ class LeaveApplication(Base):
+     status = Column(String(20), default="Pending")
+     applied_at = Column(DateTime, default=datetime.utcnow)
+ 
++
++class Attendance(Base):
++    __tablename__ = "attendance"
++    __table_args__ = (
++        UniqueConstraint("employee_id", "work_date", name="uq_attendance_employee_date"),
++    )
++
++    id = Column(Integer, primary_key=True, index=True)
++    employee_id = Column(Integer, ForeignKey("employees.id"), nullable=False, index=True)
++    work_date = Column(Date, nullable=False, index=True)
++    check_in = Column(DateTime, nullable=False)
++    check_out = Column(DateTime, nullable=True)
++    work_mode = Column(String(20), nullable=False, default="Office")
+diff --git a/backend/requirements.txt b/backend/requirements.txt
+index d8ea313..e93779a 100644
+--- a/backend/requirements.txt
++++ b/backend/requirements.txt
+@@ -3,3 +3,4 @@ uvicorn[standard]>=0.29,<1.0
+ sqlalchemy>=2.0,<3.0
+ pydantic>=2.6,<3.0
+ python-dotenv>=1.0,<2.0
++tzdata>=2024.1
+diff --git a/frontend/src/App.tsx b/frontend/src/App.tsx
+index 77d9cd8..8340bdf 100644
+--- a/frontend/src/App.tsx
++++ b/frontend/src/App.tsx
+@@ -4,6 +4,8 @@ import LeaveApply from "./pages/employee/LeaveApply";
+ import MyLeaves from "./pages/employee/MyLeaves";
+ import LeaveReview from "./pages/teamlead/LeaveReview";
+ import LeaveApprovals from "./pages/admin/LeaveApprovals";
++import Attendance from "./pages/employee/Attendance";
++import AttendanceOverview from "./pages/admin/AttendanceOverview";
+ import { getLeaveReviewQueue } from "./services/LeaveApi";
+ 
+ type AuthUser = {
+@@ -555,6 +557,13 @@ if (currentUser.role.toLowerCase() !== "admin") {
+   📅 <span>My Leave History</span>
+ </div>
+ 
++<div
++  className={`nav-item ${activePage === "attendance" ? "selected" : ""}`}
++  onClick={() => setActivePage("attendance")}
++>
++  ◷ <span>Attendance</span>
++</div>
++
+ {canReviewLeaves && (
+   <div
+     className={`nav-item ${activePage === "team-lead-reviews" ? "selected" : ""}`}
+@@ -577,7 +586,9 @@ if (currentUser.role.toLowerCase() !== "admin") {
+       </aside>
+ 
+       <main className="main-content">
+-  {activePage === "apply-leave" ? (
++  {activePage === "attendance" ? (
++    <Attendance token={token!} />
++  ) : activePage === "apply-leave" ? (
+     <LeaveApply token={token!} />
+   ) : activePage === "my-leaves" ? (
+     <MyLeaves token={token!} />
+@@ -700,7 +711,10 @@ if (currentUser.role.toLowerCase() !== "admin") {
+         >
+           ▤ <span>Departments</span>
+         </div>
+-        <div className="nav-item">
++        <div
++          className={`nav-item ${activePage === "attendance" ? "selected" : ""}`}
++          onClick={() => setActivePage("attendance")}
++        >
+           ◷ <span>Attendance</span>
+         </div>
+         <div
+@@ -737,7 +751,9 @@ if (currentUser.role.toLowerCase() !== "admin") {
+       </aside>
+ 
+       <main className="main-content">
+-        {activePage === "leave-approvals" ? (
++        {activePage === "attendance" ? (
++  <AttendanceOverview token={token!} />
++) : activePage === "leave-approvals" ? (
+   <LeaveApprovals token={token!} />
+ ) : activePage === "departments" ? (
+           <section className="content-section">
+diff --git a/frontend/src/pages/admin/AttendanceOverview.tsx b/frontend/src/pages/admin/AttendanceOverview.tsx
+new file mode 100644
+index 0000000..87ba520
+--- /dev/null
++++ b/frontend/src/pages/admin/AttendanceOverview.tsx
+@@ -0,0 +1,174 @@
++import { useEffect, useState } from "react";
++import {
++  getDailyAttendance,
++  getMonthlySummary,
++} from "../../services/AttendanceApi";
++import type { DailyResponse, SummaryResponse } from "../../types/Attendance";
++
++interface Props {
++  token: string;
++}
++
++function pad(value: number) {
++  return String(value).padStart(2, "0");
++}
++
++function todayString() {
++  const now = new Date();
++  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
++}
++
++function formatTime(value: string | null) {
++  if (!value) return "—";
++  return new Date(value).toLocaleTimeString([], {
++    hour: "2-digit",
++    minute: "2-digit",
++  });
++}
++
++export default function AttendanceOverview({ token }: Props) {
++  const [tab, setTab] = useState<"daily" | "monthly">("daily");
++  const [day, setDay] = useState(todayString());
++  const [month, setMonth] = useState(todayString().slice(0, 7));
++  const [daily, setDaily] = useState<DailyResponse | null>(null);
++  const [summary, setSummary] = useState<SummaryResponse | null>(null);
++  const [message, setMessage] = useState("");
++
++  useEffect(() => {
++    let active = true;
++
++    const load =
++      tab === "daily"
++        ? getDailyAttendance(token, day).then((data) => active && setDaily(data))
++        : getMonthlySummary(token, month).then((data) => active && setSummary(data));
++
++    load
++      .then(() => active && setMessage(""))
++      .catch((error) => {
++        if (active) {
++          setMessage(error instanceof Error ? error.message : "Could not load attendance");
++        }
++      });
++
++    return () => {
++      active = false;
++    };
++  }, [token, tab, day, month]);
++
++  return (
++    <section className="content-section">
++      <div className="page-header">
++        <div>
++          <span className="breadcrumb">Workspace / Attendance</span>
++          <h1>Attendance</h1>
++          <p>See who is present, absent or on leave, and monthly totals.</p>
++        </div>
++      </div>
++
++      <div className="actions">
++        <button
++          className={tab === "daily" ? "primary-button" : "secondary-button"}
++          onClick={() => setTab("daily")}
++        >
++          Daily
++        </button>
++        <button
++          className={tab === "monthly" ? "primary-button" : "secondary-button"}
++          onClick={() => setTab("monthly")}
++        >
++          Monthly summary
++        </button>
++        {tab === "daily" ? (
++          <input
++            type="date"
++            value={day}
++            onChange={(e) => e.target.value && setDay(e.target.value)}
++          />
++        ) : (
++          <input
++            type="month"
++            value={month}
++            onChange={(e) => e.target.value && setMonth(e.target.value)}
++          />
++        )}
++      </div>
++
++      {message && <p className="error-message">{message}</p>}
++
++      {tab === "daily" && daily && (
++        <>
++          <p>
++            Present: <strong>{daily.totals.present}</strong> · On leave:{" "}
++            <strong>{daily.totals.on_leave}</strong> · Absent:{" "}
++            <strong>{daily.totals.absent}</strong>
++          </p>
++          <div className="employee-table">
++            <table>
++              <thead>
++                <tr>
++                  <th>Employee ID</th>
++                  <th>Name</th>
++                  <th>Status</th>
++                  <th>Check in</th>
++                  <th>Check out</th>
++                  <th>Mode</th>
++                  <th>Hours</th>
++                </tr>
++              </thead>
++              <tbody>
++                {daily.rows.map((row) => (
++                  <tr key={row.employee_id}>
++                    <td>{row.employee_code}</td>
++                    <td>{row.name}</td>
++                    <td>{row.status}</td>
++                    <td>{formatTime(row.check_in)}</td>
++                    <td>{formatTime(row.check_out)}</td>
++                    <td>{row.work_mode ?? "—"}</td>
++                    <td>{row.hours_worked ?? "—"}</td>
++                  </tr>
++                ))}
++                {daily.rows.length === 0 && (
++                  <tr>
++                    <td colSpan={7}>No active employees found.</td>
++                  </tr>
++                )}
++              </tbody>
++            </table>
++          </div>
++        </>
++      )}
++
++      {tab === "monthly" && summary && (
++        <div className="employee-table">
++          <table>
++            <thead>
++              <tr>
++                <th>Employee ID</th>
++                <th>Name</th>
++                <th>Days present</th>
++                <th>WFH days</th>
++                <th>Total hours</th>
++              </tr>
++            </thead>
++            <tbody>
++              {summary.rows.map((row) => (
++                <tr key={row.employee_id}>
++                  <td>{row.employee_code}</td>
++                  <td>{row.name}</td>
++                  <td>{row.days_present}</td>
++                  <td>{row.wfh_days}</td>
++                  <td>{row.total_hours}</td>
++                </tr>
++              ))}
++              {summary.rows.length === 0 && (
++                <tr>
++                  <td colSpan={5}>No active employees found.</td>
++                </tr>
++              )}
++            </tbody>
++          </table>
++        </div>
++      )}
++    </section>
++  );
++}
+diff --git a/frontend/src/pages/employee/Attendance.tsx b/frontend/src/pages/employee/Attendance.tsx
+new file mode 100644
+index 0000000..9f42dd1
+--- /dev/null
++++ b/frontend/src/pages/employee/Attendance.tsx
+@@ -0,0 +1,187 @@
++import { useEffect, useState } from "react";
++import {
++  checkIn,
++  checkOut,
++  getMyAttendance,
++  getTodayAttendance,
++} from "../../services/AttendanceApi";
++import type {
++  AttendanceRecord,
++  MyAttendanceResponse,
++} from "../../types/Attendance";
++
++interface Props {
++  token: string;
++}
++
++function currentMonth() {
++  const now = new Date();
++  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
++}
++
++function formatTime(value: string | null) {
++  if (!value) return "—";
++  return new Date(value).toLocaleTimeString([], {
++    hour: "2-digit",
++    minute: "2-digit",
++  });
++}
++
++export default function Attendance({ token }: Props) {
++  const [today, setToday] = useState<AttendanceRecord | null>(null);
++  const [history, setHistory] = useState<MyAttendanceResponse | null>(null);
++  const [month, setMonth] = useState(currentMonth());
++  const [workMode, setWorkMode] = useState("Office");
++  const [message, setMessage] = useState("");
++  const [busy, setBusy] = useState(false);
++
++  const [reloadKey, setReloadKey] = useState(0);
++
++  useEffect(() => {
++    let active = true;
++
++    Promise.all([getTodayAttendance(token), getMyAttendance(token, month)])
++      .then(([todayRecord, monthData]) => {
++        if (!active) return;
++        setToday(todayRecord);
++        setHistory(monthData);
++        setMessage("");
++      })
++      .catch((error) => {
++        if (active) {
++          setMessage(error instanceof Error ? error.message : "Could not load attendance");
++        }
++      });
++
++    return () => {
++      active = false;
++    };
++  }, [token, month, reloadKey]);
++
++  async function handleAction(action: () => Promise<unknown>) {
++    setBusy(true);
++    setMessage("");
++    try {
++      await action();
++      setReloadKey((key) => key + 1);
++    } catch (error) {
++      setMessage(error instanceof Error ? error.message : "Action failed");
++    } finally {
++      setBusy(false);
++    }
++  }
++
++  const checkedIn = today !== null;
++  const checkedOut = today?.check_out != null;
++
++  return (
++    <section className="content-section">
++      <div className="page-header">
++        <div>
++          <span className="breadcrumb">Workspace / Attendance</span>
++          <h1>Attendance</h1>
++          <p>Check in and out, and review your attendance history.</p>
++        </div>
++      </div>
++
++      {message && <p className="error-message">{message}</p>}
++
++      <div className="employee-panel">
++        <h2>Today</h2>
++        {!checkedIn && (
++          <p>
++            <label>
++              Working from{" "}
++              <select value={workMode} onChange={(e) => setWorkMode(e.target.value)}>
++                <option value="Office">Office</option>
++                <option value="WFH">Home (WFH)</option>
++              </select>
++            </label>{" "}
++            <button
++              className="primary-button"
++              disabled={busy}
++              onClick={() => handleAction(() => checkIn(token, workMode))}
++            >
++              Check In
++            </button>
++          </p>
++        )}
++        {checkedIn && (
++          <>
++            <p>
++              Checked in at <strong>{formatTime(today.check_in)}</strong> ({today.work_mode})
++            </p>
++            {checkedOut ? (
++              <p>
++                Checked out at <strong>{formatTime(today.check_out)}</strong>
++                {today.hours_worked !== null && <> — {today.hours_worked} hours worked</>}
++              </p>
++            ) : (
++              <button
++                className="primary-button"
++                disabled={busy}
++                onClick={() => handleAction(() => checkOut(token))}
++              >
++                Check Out
++              </button>
++            )}
++          </>
++        )}
++      </div>
++
++      <div className="employee-panel">
++        <div className="panel-heading">
++          <h2>Monthly history</h2>
++          <input
++            type="month"
++            value={month}
++            onChange={(e) => e.target.value && setMonth(e.target.value)}
++          />
++        </div>
++
++        {history && (
++          <>
++            <p>
++              Days present: <strong>{history.summary.days_present}</strong> · WFH days:{" "}
++              <strong>{history.summary.wfh_days}</strong> · Total hours:{" "}
++              <strong>{history.summary.total_hours}</strong>
++              {history.summary.missed_checkouts > 0 && (
++                <> · Missed check-outs: <strong>{history.summary.missed_checkouts}</strong></>
++              )}
++            </p>
++
++            <div className="employee-table">
++              <table>
++                <thead>
++                  <tr>
++                    <th>Date</th>
++                    <th>Check in</th>
++                    <th>Check out</th>
++                    <th>Mode</th>
++                    <th>Hours</th>
++                  </tr>
++                </thead>
++                <tbody>
++                  {history.records.map((record) => (
++                    <tr key={record.id}>
++                      <td>{record.work_date}</td>
++                      <td>{formatTime(record.check_in)}</td>
++                      <td>{formatTime(record.check_out)}</td>
++                      <td>{record.work_mode}</td>
++                      <td>{record.hours_worked ?? "—"}</td>
++                    </tr>
++                  ))}
++                  {history.records.length === 0 && (
++                    <tr>
++                      <td colSpan={5}>No attendance recorded for this month.</td>
++                    </tr>
++                  )}
++                </tbody>
++              </table>
++            </div>
++          </>
++        )}
++      </div>
++    </section>
++  );
++}
+diff --git a/frontend/src/services/AttendanceApi.ts b/frontend/src/services/AttendanceApi.ts
+new file mode 100644
+index 0000000..269db12
+--- /dev/null
++++ b/frontend/src/services/AttendanceApi.ts
+@@ -0,0 +1,49 @@
++const API = "/api";
++
++async function request(path: string, token: string, options: RequestInit = {}) {
++  const response = await fetch(`${API}${path}`, {
++    ...options,
++    headers: {
++      Authorization: `Bearer ${token}`,
++      "Content-Type": "application/json",
++      ...options.headers,
++    },
++  });
++
++  const data = await response.json();
++
++  if (!response.ok) {
++    throw new Error(data.detail || "Request failed");
++  }
++
++  return data;
++}
++
++// Employee
++export function getTodayAttendance(token: string) {
++  return request("/attendance/today", token);
++}
++
++export function checkIn(token: string, workMode: string) {
++  return request("/attendance/check-in", token, {
++    method: "POST",
++    body: JSON.stringify({ work_mode: workMode }),
++  });
++}
++
++export function checkOut(token: string) {
++  return request("/attendance/check-out", token, { method: "POST" });
++}
++
++export function getMyAttendance(token: string, month: string) {
++  return request(`/attendance/me?month=${month}`, token);
++}
++
++// HR Admin
++export function getDailyAttendance(token: string, day: string) {
++  return request(`/attendance/daily?day=${day}`, token);
++}
++
++export function getMonthlySummary(token: string, month: string) {
++  return request(`/attendance/summary?month=${month}`, token);
++}
+diff --git a/frontend/src/types/Attendance.ts b/frontend/src/types/Attendance.ts
+new file mode 100644
+index 0000000..98d82ae
+--- /dev/null
++++ b/frontend/src/types/Attendance.ts
+@@ -0,0 +1,51 @@
++export interface AttendanceRecord {
++  id: number;
++  employee_id: number;
++  work_date: string;
++  check_in: string;
++  check_out: string | null;
++  work_mode: string;
++  hours_worked: number | null;
++}
++
++export interface MyAttendanceResponse {
++  month: string;
++  summary: {
++    days_present: number;
++    wfh_days: number;
++    total_hours: number;
++    missed_checkouts: number;
++  };
++  records: AttendanceRecord[];
++}
++
++export interface DailyRow {
++  employee_id: number;
++  employee_code: string;
++  name: string;
++  status: "Present" | "Absent" | "On Leave";
++  check_in: string | null;
++  check_out: string | null;
++  work_mode: string | null;
++  hours_worked: number | null;
++}
++
++export interface DailyResponse {
++  date: string;
++  totals: { present: number; on_leave: number; absent: number };
++  rows: DailyRow[];
++}
++
++export interface SummaryRow {
++  employee_id: number;
++  employee_code: string;
++  name: string;
++  days_present: number;
++  wfh_days: number;
++  total_hours: number;
++}
++
++export interface SummaryResponse {
++  month: string;
++  rows: SummaryRow[];
++}

@@ -406,3 +406,368 @@ def delete_department(department_id: int, db: Session = Depends(get_db),current_
     db.commit()
 
     return {"message": "Department deleted successfully"}
+# ---------------- LEAVE TYPE MANAGEMENT ----------------
+
+@app.post("/leave-types", response_model=schemas.LeaveTypeResponse)
+def create_leave_type(
+    leave_type: schemas.LeaveTypeCreate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_admin),
+):
+    name = leave_type.name.strip()
+    code = leave_type.code.strip().upper()
+
+    if not name or not code:
+        raise HTTPException(
+            status_code=422,
+            detail="Leave type name and code are required"
+        )
+
+    existing = db.query(models.LeaveType).filter(
+        (models.LeaveType.name == name) |
+        (models.LeaveType.code == code)
+    ).first()
+
+    if existing:
+        raise HTTPException(
+            status_code=409,
+            detail="Leave type name or code already exists"
+        )
+
+    new_leave_type = models.LeaveType(
+        **leave_type.model_dump(exclude={"name", "code"}),
+        name=name,
+        code=code,
+    )
+
+    db.add(new_leave_type)
+    db.commit()
+    db.refresh(new_leave_type)
+
+    return new_leave_type
+
+
+@app.get("/leave-types", response_model=list[schemas.LeaveTypeResponse])
+def get_leave_types(
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    query = db.query(models.LeaveType)
+
+    if current_user.role.lower() != "admin":
+        query = query.filter(models.LeaveType.is_active == True)
+
+    return query.order_by(models.LeaveType.name).all()
+
+# ---------------- LEAVE APPLICATION ----------------
+
+@app.post(
+    "/leave-applications",
+    response_model=schemas.LeaveApplicationResponse
+)
+def apply_for_leave(
+    application: schemas.LeaveApplicationCreate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    if current_user.role.lower() != "employee":
+        raise HTTPException(
+            status_code=403,
+            detail="Employee access required"
+        )
+
+    employee = db.query(models.Employee).filter(
+        models.Employee.user_id == current_user.id
+    ).first()
+
+    if not employee:
+        raise HTTPException(
+            status_code=404,
+            detail="No employee record linked to this account"
+        )
+
+    if application.start_date > application.end_date:
+        raise HTTPException(
+            status_code=422,
+            detail="End date cannot be before start date"
+        )
+
+    if not application.reason.strip():
+        raise HTTPException(
+            status_code=422,
+            detail="Leave reason is required"
+        )
+
+    leave_type = db.query(models.LeaveType).filter(
+        models.LeaveType.id == application.leave_type_id,
+        models.LeaveType.is_active == True
+    ).first()
+
+    if not leave_type:
+        raise HTTPException(
+            status_code=404,
+            detail="Active leave type not found"
+        )
+
+    new_application = models.LeaveApplication(
+        employee_id=employee.id,
+        leave_type_id=application.leave_type_id,
+        assigned_team_lead_id=employee.team_lead_user_id,
+        start_date=application.start_date,
+        end_date=application.end_date,
+        reason=application.reason.strip(),
+    )
+
+    db.add(new_application)
+    db.commit()
+    db.refresh(new_application)
+
+    return new_application
+
+@app.get(
+    "/leave-applications/me",
+    response_model=list[schemas.LeaveApplicationResponse]
+)
+def get_my_leave_applications(
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    if current_user.role.lower() != "employee":
+        raise HTTPException(
+            status_code=403,
+            detail="Employee access required"
+        )
+
+    employee = db.query(models.Employee).filter(
+        models.Employee.user_id == current_user.id
+    ).first()
+
+    if not employee:
+        raise HTTPException(
+            status_code=404,
+            detail="No employee record linked to this account"
+        )
+
+    return db.query(models.LeaveApplication).filter(
+        models.LeaveApplication.employee_id == employee.id
+    ).order_by(
+        models.LeaveApplication.applied_at.desc()
+    ).all()
+
+# ---------------- TEAM LEAD LEAVE REVIEW ----------------
+
+@app.put("/leave-applications/{application_id}/team-lead-review")
+def team_lead_review(
+    application_id: int,
+    review: schemas.LeaveReview,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    application = db.query(models.LeaveApplication).filter(
+        models.LeaveApplication.id == application_id
+    ).first()
+
+    if not application:
+        raise HTTPException(status_code=404, detail="Leave application not found")
+
+    if application.assigned_team_lead_id != current_user.id:
+        raise HTTPException(
+            status_code=403,
+            detail="You are not the assigned Team Lead"
+        )
+
+    if application.hr_status != "Pending":
+        raise HTTPException(
+            status_code=409,
+            detail="HR has already made the final decision"
+        )
+
+    decision = review.decision.strip().lower()
+
+    if decision not in ["approve", "reject"]:
+        raise HTTPException(
+            status_code=422,
+            detail="Decision must be approve or reject"
+        )
+
+    application.team_lead_status = (
+        "Approved" if decision == "approve" else "Rejected"
+    )
+    application.team_lead_remarks = review.remarks
+
+    db.commit()
+
+    return {
+        "message": "Team Lead review submitted. Awaiting HR's final decision.",
+        "team_lead_status": application.team_lead_status,
+        "hr_status": application.hr_status,
+        "final_status": application.status
+    }
+
+# ---------------- HR FINAL LEAVE DECISION ----------------
+
+@app.put("/leave-applications/{application_id}/hr-review")
+def hr_leave_review(
+    application_id: int,
+    review: schemas.LeaveReview,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_admin),
+):
+    application = db.query(models.LeaveApplication).filter(
+        models.LeaveApplication.id == application_id
+    ).first()
+
+    if not application:
+        raise HTTPException(
+            status_code=404,
+            detail="Leave application not found"
+        )
+
+    if application.hr_status != "Pending":
+        raise HTTPException(
+            status_code=409,
+            detail="HR has already made the final decision"
+        )
+
+    decision = review.decision.strip().lower()
+
+    if decision not in ["approve", "reject"]:
+        raise HTTPException(
+            status_code=422,
+            detail="Decision must be approve or reject"
+        )
+
+    final_status = "Approved" if decision == "approve" else "Rejected"
+
+    application.hr_status = final_status
+    application.hr_remarks = review.remarks
+    application.status = final_status
+
+    db.commit()
+    db.refresh(application)
+
+    return {
+        "message": f"Leave application {final_status.lower()} by HR",
+        "final_status": application.status
+    }
+
+# ---------------- LEAVE REVIEW QUEUE ----------------
+
+@app.get(
+    "/leave-applications/review-queue",
+    response_model=list[schemas.LeaveApplicationResponse]
+)
+def get_leave_review_queue(
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    if current_user.role.lower() == "admin":
+        query = db.query(models.LeaveApplication)
+
+    else:
+        is_team_lead = db.query(models.Employee).filter(
+            models.Employee.team_lead_user_id == current_user.id
+        ).first()
+
+        if not is_team_lead:
+            raise HTTPException(
+                status_code=403,
+                detail="HR Admin or assigned Team Lead access required"
+            )
+
+        query = db.query(models.LeaveApplication).filter(
+            models.LeaveApplication.assigned_team_lead_id == current_user.id
+        )
+
+    return query.order_by(
+        models.LeaveApplication.applied_at.desc()
+    ).all()
+
+# ---------------- TEAM LEAD ASSIGNMENT ----------------
+
+@app.put("/employees/{employee_id}/assign-team-lead")
+def assign_team_lead(
+    employee_id: int,
+    team_lead_user_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_admin),
+):
+    employee = db.query(models.Employee).filter(
+        models.Employee.id == employee_id
+    ).first()
+
+    if not employee:
+        raise HTTPException(status_code=404, detail="Employee not found")
+
+    team_lead = db.query(models.User).filter(
+        models.User.id == team_lead_user_id,
+        models.User.role == "employee"
+    ).first()
+
+    if not team_lead:
+        raise HTTPException(
+            status_code=404,
+            detail="Team Lead account not found"
+        )
+
+    linked_employee = db.query(models.Employee).filter(
+        models.Employee.user_id == team_lead_user_id
+    ).first()
+
+    if not linked_employee:
+        raise HTTPException(
+            status_code=400,
+            detail="Team Lead must be linked to an employee record"
+        )
+
+    if employee.id == linked_employee.id:
+        raise HTTPException(
+            status_code=400,
+            detail="An employee cannot be their own Team Lead"
+        )
+
+    employee.team_lead_user_id = team_lead_user_id
+    db.commit()
+
+    return {"message": "Team Lead assigned successfully"}
+
+@app.put("/leave-types/{leave_type_id}", response_model=schemas.LeaveTypeResponse)
+def update_leave_type(
+    leave_type_id: int,
+    updates: schemas.LeaveTypeUpdate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_admin),
+):
+    leave_type = db.query(models.LeaveType).filter(
+        models.LeaveType.id == leave_type_id
+    ).first()
+
+    if not leave_type:
+        raise HTTPException(status_code=404, detail="Leave type not found")
+
+    data = updates.model_dump(exclude_unset=True)
+
+    if "name" in data and data["name"] is not None:
+       data["name"] = data["name"].strip()
+       if not data["name"]:
+        raise HTTPException(status_code=422, detail="Name cannot be empty")
+
+    if data.get("annual_allowance") is not None and data["annual_allowance"] < 0:
+        raise HTTPException(status_code=422, detail="Allowance cannot be negative")
+
+    if data.get("max_carry_forward") is not None and data["max_carry_forward"] < 0:
+        raise HTTPException(status_code=422, detail="Carry-forward limit cannot be negative")
+
+    if data.get("carry_forward") is False:
+        data["max_carry_forward"] = 0
+
+    for key, value in data.items():
+        setattr(leave_type, key, value)
+
+    try:
+        db.commit()
+        db.refresh(leave_type)
+        return leave_type
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Leave type name already exists")

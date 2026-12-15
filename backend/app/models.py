@@ -1,4 +1,5 @@
-from sqlalchemy import Column, Integer, String, Date, ForeignKey
+from sqlalchemy import Column, Integer, String, Date, DateTime, Boolean, ForeignKey
+from datetime import datetime
 from app.database import Base
 
 
@@ -36,8 +37,48 @@ class Employee(Base):
     gender = Column(String(20))
 
     department_id = Column(Integer, ForeignKey("departments.id"))
+    team_lead_user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
     designation = Column(String(100))
 
     joining_date = Column(Date)
     employment_type = Column(String(30))
     status = Column(String(30), default="Active")
+
+
+class LeaveType(Base):
+    __tablename__ = "leave_types"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(100), unique=True, nullable=False)
+    code = Column(String(20), unique=True, nullable=False)
+    annual_allowance = Column(Integer, nullable=False, default=0)
+    carry_forward = Column(Boolean, default=False)
+    max_carry_forward = Column(Integer, default=0)
+    is_paid = Column(Boolean, default=True)
+    requires_document = Column(Boolean, default=False)
+    is_active = Column(Boolean, default=True)
+
+
+class LeaveApplication(Base):
+    __tablename__ = "leave_applications"
+
+    id = Column(Integer, primary_key=True, index=True)
+
+    employee_id = Column(Integer, ForeignKey("employees.id"), nullable=False)
+    leave_type_id = Column(Integer, ForeignKey("leave_types.id"), nullable=False)
+
+    assigned_team_lead_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+
+    start_date = Column(Date, nullable=False)
+    end_date = Column(Date, nullable=False)
+    reason = Column(String(1000), nullable=False)
+
+    team_lead_status = Column(String(20), default="Pending")
+    team_lead_remarks = Column(String(500))
+
+    hr_status = Column(String(20), default="Pending")
+    hr_remarks = Column(String(500))
+
+    status = Column(String(20), default="Pending")
+    applied_at = Column(DateTime, default=datetime.utcnow)
+

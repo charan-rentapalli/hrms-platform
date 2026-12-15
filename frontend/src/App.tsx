@@ -1,5 +1,10 @@
 import { useEffect, useState } from "react";
 import "./App.css";
+import LeaveApply from "./pages/employee/LeaveApply";
+import MyLeaves from "./pages/employee/MyLeaves";
+import LeaveReview from "./pages/teamlead/LeaveReview";
+import LeaveApprovals from "./pages/admin/LeaveApprovals";
+import { getLeaveReviewQueue } from "./services/LeaveApi";
 
 type AuthUser = {
   id: number;
@@ -49,6 +54,7 @@ function App() {
 });
   const [departments, setDepartments] = useState<Department[]>([]);
   const [activePage, setActivePage] = useState("dashboard");
+  const [canReviewLeaves, setCanReviewLeaves] = useState(false);
   const [departmentForm, setDepartmentForm] = useState("");
   const [editingDepartmentId, setEditingDepartmentId] = useState<number | null>(
     null,
@@ -268,7 +274,8 @@ async function linkEmployeeAccount(employeeId: number) {
     setEmployees([]);
   }
 
-  useEffect(() => {
+  
+useEffect(() => {
   const storedToken = localStorage.getItem("hrms_token");
 
   if (!storedToken) {
@@ -296,6 +303,18 @@ async function linkEmployeeAccount(employeeId: number) {
     .catch(() => logout())
     .finally(() => setAuthLoading(false));
 }, []);
+
+useEffect(() => {
+  if (!token || !currentUser || currentUser.role.toLowerCase() === "admin") {
+    setCanReviewLeaves(false);
+    return;
+  }
+
+  getLeaveReviewQueue(token)
+    .then(() => setCanReviewLeaves(true))
+    .catch(() => setCanReviewLeaves(false));
+}, [token, currentUser]);
+
   async function submitAuth(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setError("");
@@ -515,7 +534,35 @@ if (currentUser.role.toLowerCase() !== "admin") {
         </div>
 
         <div className="nav-label">EMPLOYEE WORKSPACE</div>
-        <div className="nav-item selected">♙ <span>My Profile</span></div>
+        <div
+  className={`nav-item ${activePage === "profile" ? "selected" : ""}`}
+  onClick={() => setActivePage("profile")}
+>
+  ♙ <span>My Profile</span>
+</div>
+
+<div
+  className={`nav-item ${activePage === "apply-leave" ? "selected" : ""}`}
+  onClick={() => setActivePage("apply-leave")}
+>
+  📝 <span>Apply Leave</span>
+</div>
+
+<div
+  className={`nav-item ${activePage === "my-leaves" ? "selected" : ""}`}
+  onClick={() => setActivePage("my-leaves")}
+>
+  📅 <span>My Leave History</span>
+</div>
+
+{canReviewLeaves && (
+  <div
+    className={`nav-item ${activePage === "team-lead-reviews" ? "selected" : ""}`}
+    onClick={() => setActivePage("team-lead-reviews")}
+  >
+    ✓ <span>Team Lead Reviews</span>
+  </div>
+)}
 
         <div className="sidebar-bottom">
           <div className="avatar">
@@ -530,14 +577,14 @@ if (currentUser.role.toLowerCase() !== "admin") {
       </aside>
 
       <main className="main-content">
-        <header className="topbar">
-          <div>
-            <span className="breadcrumb">Employee Workspace</span>
-            <h1>My Profile</h1>
-          </div>
-        </header>
-
-        {loading ? (
+  {activePage === "apply-leave" ? (
+    <LeaveApply token={token!} />
+  ) : activePage === "my-leaves" ? (
+    <MyLeaves token={token!} />
+  ) : activePage === "team-lead-reviews" && canReviewLeaves ? (
+    <LeaveReview token={token!} />
+  ) : loading ? (
+    
           <p>Loading profile...</p>
         ) : myProfile ? (
           <>
@@ -656,9 +703,12 @@ if (currentUser.role.toLowerCase() !== "admin") {
         <div className="nav-item">
           ◷ <span>Attendance</span>
         </div>
-        <div className="nav-item">
-          ▧ <span>Leave management</span>
-        </div>
+        <div
+  className={`nav-item ${activePage === "leave-approvals" ? "selected" : ""}`}
+  onClick={() => setActivePage("leave-approvals")}
+>
+  ▧ <span>Leave Approvals</span>
+</div>
           </>
 )}
 
@@ -687,7 +737,9 @@ if (currentUser.role.toLowerCase() !== "admin") {
       </aside>
 
       <main className="main-content">
-        {activePage === "departments" ? (
+        {activePage === "leave-approvals" ? (
+  <LeaveApprovals token={token!} />
+) : activePage === "departments" ? (
           <section className="content-section">
             <div className="page-header">
               <div>
@@ -934,14 +986,16 @@ if (currentUser.role.toLowerCase() !== "admin") {
                                 Edit
                               </button>
                               <button
+                                type="button"
+                                onClick={() => linkEmployeeAccount(employee.id)}
+                              >
+                                Link Account
+                              </button>
+                              <button
+                                type="button"
                                 className="delete-action"
                                 onClick={() => deleteEmployee(employee.id)}
                               >
-                                <button
-  onClick={() => linkEmployeeAccount(employee.id)}
->
-  Link Account
-</button>
                                 Delete
                               </button>
                             </div>

@@ -15,7 +15,12 @@ from app.database import get_db
 from app.models import User
 
 security = HTTPBearer()
-SECRET_KEY = os.getenv("AUTH_SECRET", "change-this-auth-secret-in-production")
+SECRET_KEY = os.getenv("AUTH_SECRET")
+if not SECRET_KEY or SECRET_KEY == "change-this-auth-secret-in-production":
+    raise RuntimeError(
+        "AUTH_SECRET is not set. Copy backend/.env.example to backend/.env and set "
+        "AUTH_SECRET (python -c \"import secrets; print(secrets.token_hex(32))\")."
+    )
 TOKEN_LIFETIME_MINUTES = 480
 PBKDF2_ITERATIONS = 200_000
 

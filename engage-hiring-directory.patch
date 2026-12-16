@@ -1,0 +1,2819 @@
+diff --git a/backend/app/directory.py b/backend/app/directory.py
+new file mode 100644
+index 0000000..d767196
+--- /dev/null
++++ b/backend/app/directory.py
+@@ -0,0 +1,64 @@
++from fastapi import APIRouter, Depends, Query
++from sqlalchemy import or_
++from sqlalchemy.orm import Session
++
++from app import models
++from app.auth import get_current_user
++from app.database import get_db
++
++router = APIRouter(prefix="/directory", tags=["Directory"])
++
++
++@router.get("")
++def company_directory(
++    search: str | None = Query(default=None, max_length=100),
++    department_id: int | None = Query(default=None),
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(get_current_user),
++):
++    """Colleague directory for every logged-in user. Shows work details only
++    (no date of birth, gender, salary or leave information)."""
++    query = (
++        db.query(models.Employee, models.Department)
++        .outerjoin(models.Department, models.Department.id == models.Employee.department_id)
++        .filter(models.Employee.status == "Active")
++    )
++    if department_id is not None:
++        query = query.filter(models.Employee.department_id == department_id)
++    if search and search.strip():
++        like = f"%{search.strip()}%"
++        query = query.filter(
++            or_(
++                models.Employee.first_name.ilike(like),
++                models.Employee.last_name.ilike(like),
++                models.Employee.email.ilike(like),
++                models.Employee.designation.ilike(like),
++                models.Employee.employee_id.ilike(like),
++                models.Department.name.ilike(like),
++            )
++        )
++
++    rows = query.order_by(models.Employee.first_name, models.Employee.last_name).all()
++
++    manager_ids = {e.team_lead_user_id for e, _ in rows if e.team_lead_user_id}
++    managers = (
++        {u.id: u.name for u in db.query(models.User).filter(models.User.id.in_(manager_ids))}
++        if manager_ids
++        else {}
++    )
++
++    return [
++        {
++            "id": e.id,
++            "employee_code": e.employee_id,
++            "name": f"{e.first_name} {e.last_name}",
++            "designation": e.designation,
++            "department": d.name if d else None,
++            "email": e.email,
++            "phone": e.phone,
++            "employment_type": e.employment_type,
++            "joining_date": e.joining_date,
++            "reports_to": managers.get(e.team_lead_user_id),
++        }
++        for e, d in rows
++    ]
+diff --git a/backend/app/engage.py b/backend/app/engage.py
+new file mode 100644
+index 0000000..db37389
+--- /dev/null
++++ b/backend/app/engage.py
+@@ -0,0 +1,409 @@
++from datetime import datetime
++
++from fastapi import APIRouter, Depends, HTTPException, Query
++from pydantic import BaseModel, Field
++from sqlalchemy import func
++from sqlalchemy.orm import Session
++
++from app import models
++from app.auth import get_current_user
++from app.database import get_db
++
++router = APIRouter(prefix="/engage", tags=["Engage"])
++
++KINDS = {"post", "poll", "appreciation"}
++BADGES = [
++    "Great work",
++    "Team player",
++    "Above and beyond",
++    "Helpful",
++    "Innovative",
++    "Problem solver",
++]
++
++
++class PostCreate(BaseModel):
++    kind: str = "post"
++    content: str = Field(min_length=1, max_length=2000)
++    options: list[str] | None = None
++    recipient_employee_id: int | None = None
++    badge: str | None = None
++
++
++class VoteRequest(BaseModel):
++    option_id: int
++
++
++class CommentCreate(BaseModel):
++    content: str = Field(min_length=1, max_length=1000)
++
++
++def iso_utc(value: datetime | None) -> str | None:
++    return value.isoformat() + "Z" if value else None
++
++
++def is_admin(user: models.User) -> bool:
++    return user.role.lower() == "admin"
++
++
++def author_info(user: models.User | None, employee: models.Employee | None) -> dict:
++    if user is None:
++        return {"id": None, "name": "Former employee", "designation": None}
++    designation = employee.designation if employee else None
++    if not designation and is_admin(user):
++        designation = "HR Admin"
++    return {"id": user.id, "name": user.name, "designation": designation}
++
++
++def build_posts(db: Session, posts: list[models.Post], me: models.User) -> list[dict]:
++    if not posts:
++        return []
++
++    post_ids = [p.id for p in posts]
++    user_ids = {p.author_id for p in posts}
++    users = {u.id: u for u in db.query(models.User).filter(models.User.id.in_(user_ids))}
++    employees_by_user = {
++        e.user_id: e
++        for e in db.query(models.Employee).filter(models.Employee.user_id.in_(user_ids))
++    }
++
++    recipient_ids = {p.recipient_employee_id for p in posts if p.recipient_employee_id}
++    recipients = (
++        {e.id: e for e in db.query(models.Employee).filter(models.Employee.id.in_(recipient_ids))}
++        if recipient_ids
++        else {}
++    )
++
++    options: dict[int, list[models.PollOption]] = {}
++    for o in (
++        db.query(models.PollOption)
++        .filter(models.PollOption.post_id.in_(post_ids))
++        .order_by(models.PollOption.position)
++    ):
++        options.setdefault(o.post_id, []).append(o)
++
++    vote_counts = dict(
++        db.query(models.PollVote.option_id, func.count(models.PollVote.id))
++        .filter(models.PollVote.post_id.in_(post_ids))
++        .group_by(models.PollVote.option_id)
++        .all()
++    )
++    my_votes = {
++        v.post_id: v.option_id
++        for v in db.query(models.PollVote).filter(
++            models.PollVote.post_id.in_(post_ids), models.PollVote.user_id == me.id
++        )
++    }
++    like_counts = dict(
++        db.query(models.PostLike.post_id, func.count(models.PostLike.id))
++        .filter(models.PostLike.post_id.in_(post_ids))
++        .group_by(models.PostLike.post_id)
++        .all()
++    )
++    my_likes = {
++        l.post_id
++        for l in db.query(models.PostLike).filter(
++            models.PostLike.post_id.in_(post_ids), models.PostLike.user_id == me.id
++        )
++    }
++    comment_counts = dict(
++        db.query(models.PostComment.post_id, func.count(models.PostComment.id))
++        .filter(models.PostComment.post_id.in_(post_ids))
++        .group_by(models.PostComment.post_id)
++        .all()
++    )
++
++    result = []
++    for p in posts:
++        item = {
++            "id": p.id,
++            "kind": p.kind,
++            "content": p.content,
++            "badge": p.badge,
++            "created_at": iso_utc(p.created_at),
++            "author": author_info(users.get(p.author_id), employees_by_user.get(p.author_id)),
++            "recipient": None,
++            "poll": None,
++            "like_count": like_counts.get(p.id, 0),
++            "liked_by_me": p.id in my_likes,
++            "comment_count": comment_counts.get(p.id, 0),
++            "can_delete": p.author_id == me.id or is_admin(me),
++        }
++
++        if p.recipient_employee_id and p.recipient_employee_id in recipients:
++            r = recipients[p.recipient_employee_id]
++            item["recipient"] = {
++                "employee_id": r.id,
++                "name": f"{r.first_name} {r.last_name}",
++                "designation": r.designation,
++            }
++
++        if p.kind == "poll":
++            poll_options = options.get(p.id, [])
++            item["poll"] = {
++                "options": [
++                    {"id": o.id, "text": o.text, "votes": vote_counts.get(o.id, 0)}
++                    for o in poll_options
++                ],
++                "total_votes": sum(vote_counts.get(o.id, 0) for o in poll_options),
++                "my_option_id": my_votes.get(p.id),
++            }
++
++        result.append(item)
++
++    return result
++
++
++def get_post_or_404(db: Session, post_id: int) -> models.Post:
++    post = db.query(models.Post).filter(models.Post.id == post_id).first()
++    if not post:
++        raise HTTPException(status_code=404, detail="Post not found")
++    return post
++
++
++# ---------------- Feed ----------------
++
++@router.get("/meta")
++def engage_meta(current_user: models.User = Depends(get_current_user)):
++    return {"badges": BADGES}
++
++
++@router.get("/feed")
++def get_feed(
++    before_id: int | None = Query(default=None),
++    limit: int = Query(default=20, ge=1, le=50),
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(get_current_user),
++):
++    query = db.query(models.Post)
++    if before_id is not None:
++        query = query.filter(models.Post.id < before_id)
++    posts = query.order_by(models.Post.id.desc()).limit(limit + 1).all()
++
++    has_more = len(posts) > limit
++    posts = posts[:limit]
++    return {"posts": build_posts(db, posts, current_user), "has_more": has_more}
++
++
++@router.post("/posts")
++def create_post(
++    body: PostCreate,
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(get_current_user),
++):
++    if body.kind not in KINDS:
++        raise HTTPException(status_code=422, detail="Post type must be post, poll or appreciation")
++
++    content = body.content.strip()
++    if not content:
++        raise HTTPException(status_code=422, detail="Please write something")
++
++    option_texts: list[str] = []
++    recipient = None
++    badge = None
++
++    if body.kind == "poll":
++        seen = set()
++        for raw in body.options or []:
++            text = raw.strip()
++            if not text:
++                continue
++            if len(text) > 100:
++                raise HTTPException(status_code=422, detail="Poll options must be 100 characters or fewer")
++            if text.lower() in seen:
++                raise HTTPException(status_code=422, detail="Poll options must be different from each other")
++            seen.add(text.lower())
++            option_texts.append(text)
++        if not 2 <= len(option_texts) <= 6:
++            raise HTTPException(status_code=422, detail="A poll needs between 2 and 6 options")
++
++    if body.kind == "appreciation":
++        if body.recipient_employee_id is None:
++            raise HTTPException(status_code=422, detail="Choose who you want to appreciate")
++        recipient = (
++            db.query(models.Employee)
++            .filter(
++                models.Employee.id == body.recipient_employee_id,
++                models.Employee.status == "Active",
++            )
++            .first()
++        )
++        if not recipient:
++            raise HTTPException(status_code=404, detail="Employee not found")
++        if recipient.user_id == current_user.id:
++            raise HTTPException(status_code=422, detail="You can't appreciate yourself")
++        if body.badge is not None:
++            if body.badge not in BADGES:
++                raise HTTPException(status_code=422, detail="Unknown appreciation badge")
++            badge = body.badge
++
++    post = models.Post(
++        author_id=current_user.id,
++        kind=body.kind,
++        content=content,
++        recipient_employee_id=recipient.id if recipient else None,
++        badge=badge,
++        created_at=datetime.utcnow(),
++    )
++    db.add(post)
++    db.flush()
++
++    for position, text in enumerate(option_texts):
++        db.add(models.PollOption(post_id=post.id, text=text, position=position))
++
++    db.commit()
++    db.refresh(post)
++    return build_posts(db, [post], current_user)[0]
++
++
++@router.delete("/posts/{post_id}")
++def delete_post(
++    post_id: int,
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(get_current_user),
++):
++    post = get_post_or_404(db, post_id)
++    if post.author_id != current_user.id and not is_admin(current_user):
++        raise HTTPException(status_code=403, detail="You can only delete your own posts")
++
++    for model in (models.PollVote, models.PollOption, models.PostLike, models.PostComment):
++        db.query(model).filter(model.post_id == post_id).delete()
++    db.delete(post)
++    db.commit()
++    return {"message": "Post deleted"}
++
++
++# ---------------- Reactions, votes, comments ----------------
++
++@router.post("/posts/{post_id}/like")
++def toggle_like(
++    post_id: int,
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(get_current_user),
++):
++    get_post_or_404(db, post_id)
++    existing = (
++        db.query(models.PostLike)
++        .filter(models.PostLike.post_id == post_id, models.PostLike.user_id == current_user.id)
++        .first()
++    )
++    if existing:
++        db.delete(existing)
++        liked = False
++    else:
++        db.add(models.PostLike(post_id=post_id, user_id=current_user.id))
++        liked = True
++    db.commit()
++
++    count = db.query(models.PostLike).filter(models.PostLike.post_id == post_id).count()
++    return {"liked": liked, "like_count": count}
++
++
++@router.post("/posts/{post_id}/vote")
++def vote(
++    post_id: int,
++    body: VoteRequest,
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(get_current_user),
++):
++    post = get_post_or_404(db, post_id)
++    if post.kind != "poll":
++        raise HTTPException(status_code=422, detail="This post is not a poll")
++
++    option = (
++        db.query(models.PollOption)
++        .filter(models.PollOption.id == body.option_id, models.PollOption.post_id == post_id)
++        .first()
++    )
++    if not option:
++        raise HTTPException(status_code=404, detail="Option not found")
++
++    existing = (
++        db.query(models.PollVote)
++        .filter(models.PollVote.post_id == post_id, models.PollVote.user_id == current_user.id)
++        .first()
++    )
++    if existing:
++        existing.option_id = option.id  # voters may change their mind
++    else:
++        db.add(models.PollVote(post_id=post_id, option_id=option.id, user_id=current_user.id))
++    db.commit()
++
++    return build_posts(db, [post], current_user)[0]
++
++
++@router.get("/posts/{post_id}/comments")
++def list_comments(
++    post_id: int,
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(get_current_user),
++):
++    get_post_or_404(db, post_id)
++    comments = (
++        db.query(models.PostComment)
++        .filter(models.PostComment.post_id == post_id)
++        .order_by(models.PostComment.id)
++        .all()
++    )
++    user_ids = {c.author_id for c in comments}
++    users = (
++        {u.id: u for u in db.query(models.User).filter(models.User.id.in_(user_ids))}
++        if user_ids
++        else {}
++    )
++    return [
++        {
++            "id": c.id,
++            "content": c.content,
++            "created_at": iso_utc(c.created_at),
++            "author": {"id": c.author_id, "name": users[c.author_id].name if c.author_id in users else "Former employee"},
++            "can_delete": c.author_id == current_user.id or is_admin(current_user),
++        }
++        for c in comments
++    ]
++
++
++@router.post("/posts/{post_id}/comments")
++def add_comment(
++    post_id: int,
++    body: CommentCreate,
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(get_current_user),
++):
++    get_post_or_404(db, post_id)
++    content = body.content.strip()
++    if not content:
++        raise HTTPException(status_code=422, detail="Please write a comment")
++
++    comment = models.PostComment(
++        post_id=post_id,
++        author_id=current_user.id,
++        content=content,
++        created_at=datetime.utcnow(),
++    )
++    db.add(comment)
++    db.commit()
++    db.refresh(comment)
++    return {
++        "id": comment.id,
++        "content": comment.content,
++        "created_at": iso_utc(comment.created_at),
++        "author": {"id": current_user.id, "name": current_user.name},
++        "can_delete": True,
++    }
++
++
++@router.delete("/comments/{comment_id}")
++def delete_comment(
++    comment_id: int,
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(get_current_user),
++):
++    comment = db.query(models.PostComment).filter(models.PostComment.id == comment_id).first()
++    if not comment:
++        raise HTTPException(status_code=404, detail="Comment not found")
++    if comment.author_id != current_user.id and not is_admin(current_user):
++        raise HTTPException(status_code=403, detail="You can only delete your own comments")
++    db.delete(comment)
++    db.commit()
++    return {"message": "Comment deleted"}
+diff --git a/backend/app/hiring.py b/backend/app/hiring.py
+new file mode 100644
+index 0000000..b4d6f39
+--- /dev/null
++++ b/backend/app/hiring.py
+@@ -0,0 +1,415 @@
++import re
++from datetime import datetime
++
++from fastapi import APIRouter, Depends, HTTPException, Query
++from pydantic import BaseModel, Field
++from sqlalchemy import func
++from sqlalchemy.orm import Session
++
++from app import models
++from app.attendance import require_admin
++from app.auth import get_current_user
++from app.database import get_db
++
++router = APIRouter(prefix="/hiring", tags=["Hiring"])
++
++EMPLOYMENT_TYPES = ["Full-time", "Part-time", "Contract", "Internship"]
++JOB_STATUSES = ["Open", "Closed"]
++APPLICATION_STATUSES = ["New", "Shortlisted", "Interviewing", "Offered", "Hired", "Rejected"]
++EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
++
++
++class JobInput(BaseModel):
++    title: str = Field(min_length=1, max_length=150)
++    department: str | None = Field(default=None, max_length=100)
++    location: str | None = Field(default=None, max_length=100)
++    employment_type: str = "Full-time"
++    experience: str | None = Field(default=None, max_length=50)
++    openings: int = Field(default=1, ge=1, le=500)
++    description: str = Field(min_length=1, max_length=5000)
++    requirements: str | None = Field(default=None, max_length=3000)
++    status: str = "Open"
++
++
++class ApplyRequest(BaseModel):
++    phone: str | None = Field(default=None, max_length=30)
++    resume_url: str | None = Field(default=None, max_length=500)
++    note: str | None = Field(default=None, max_length=1000)
++
++
++class ReferRequest(BaseModel):
++    candidate_name: str = Field(min_length=1, max_length=150)
++    candidate_email: str = Field(min_length=3, max_length=150)
++    candidate_phone: str | None = Field(default=None, max_length=30)
++    resume_url: str | None = Field(default=None, max_length=500)
++    note: str | None = Field(default=None, max_length=1000)
++
++
++class ApplicationUpdate(BaseModel):
++    status: str
++    hr_notes: str | None = Field(default=None, max_length=1000)
++
++
++def iso_utc(value: datetime | None) -> str | None:
++    return value.isoformat() + "Z" if value else None
++
++
++def clean(value: str | None) -> str | None:
++    if value is None:
++        return None
++    value = value.strip()
++    return value or None
++
++
++def check_job_input(body: JobInput):
++    if body.employment_type not in EMPLOYMENT_TYPES:
++        raise HTTPException(status_code=422, detail=f"Employment type must be one of: {', '.join(EMPLOYMENT_TYPES)}")
++    if body.status not in JOB_STATUSES:
++        raise HTTPException(status_code=422, detail="Status must be Open or Closed")
++    if not body.title.strip() or not body.description.strip():
++        raise HTTPException(status_code=422, detail="Title and description are required")
++
++
++def check_resume_url(url: str | None) -> str | None:
++    url = clean(url)
++    if url and not re.match(r"^https?://", url, re.IGNORECASE):
++        raise HTTPException(status_code=422, detail="Resume link must start with http:// or https://")
++    return url
++
++
++def serialize_job(job: models.Job, counts: dict, applied_ids: set, referral_counts: dict, admin: bool) -> dict:
++    data = {
++        "id": job.id,
++        "title": job.title,
++        "department": job.department,
++        "location": job.location,
++        "employment_type": job.employment_type,
++        "experience": job.experience,
++        "openings": job.openings,
++        "description": job.description,
++        "requirements": job.requirements,
++        "status": job.status,
++        "created_at": iso_utc(job.created_at),
++        "applied_by_me": job.id in applied_ids,
++        "my_referrals": referral_counts.get(job.id, 0),
++    }
++    if admin:
++        data["application_count"] = counts.get(job.id, 0)
++    return data
++
++
++def job_context(db: Session, jobs: list[models.Job], me: models.User):
++    ids = [j.id for j in jobs]
++    if not ids:
++        return {}, set(), {}
++    counts = dict(
++        db.query(models.JobApplication.job_id, func.count(models.JobApplication.id))
++        .filter(models.JobApplication.job_id.in_(ids))
++        .group_by(models.JobApplication.job_id)
++        .all()
++    )
++    mine = db.query(models.JobApplication).filter(
++        models.JobApplication.job_id.in_(ids),
++        models.JobApplication.submitted_by_user_id == me.id,
++    )
++    applied = set()
++    referrals: dict[int, int] = {}
++    for a in mine:
++        if a.kind == "Applied":
++            applied.add(a.job_id)
++        else:
++            referrals[a.job_id] = referrals.get(a.job_id, 0) + 1
++    return counts, applied, referrals
++
++
++def get_open_job(db: Session, job_id: int) -> models.Job:
++    job = db.query(models.Job).filter(models.Job.id == job_id).first()
++    if not job:
++        raise HTTPException(status_code=404, detail="Job not found")
++    if job.status != "Open":
++        raise HTTPException(status_code=409, detail="This job is no longer accepting applications")
++    return job
++
++
++# ---------------- Jobs ----------------
++
++@router.get("/meta")
++def hiring_meta(current_user: models.User = Depends(get_current_user)):
++    return {
++        "employment_types": EMPLOYMENT_TYPES,
++        "application_statuses": APPLICATION_STATUSES,
++    }
++
++
++@router.get("/jobs")
++def list_jobs(
++    status: str | None = Query(default=None),
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(get_current_user),
++):
++    admin = current_user.role.lower() == "admin"
++    query = db.query(models.Job)
++    if not admin:
++        query = query.filter(models.Job.status == "Open")
++    elif status in JOB_STATUSES:
++        query = query.filter(models.Job.status == status)
++
++    jobs = query.order_by(models.Job.id.desc()).all()
++    counts, applied, referrals = job_context(db, jobs, current_user)
++    return [serialize_job(j, counts, applied, referrals, admin) for j in jobs]
++
++
++@router.post("/jobs")
++def create_job(
++    body: JobInput,
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(require_admin),
++):
++    check_job_input(body)
++    job = models.Job(
++        title=body.title.strip(),
++        department=clean(body.department),
++        location=clean(body.location),
++        employment_type=body.employment_type,
++        experience=clean(body.experience),
++        openings=body.openings,
++        description=body.description.strip(),
++        requirements=clean(body.requirements),
++        status=body.status,
++        posted_by=current_user.id,
++        created_at=datetime.utcnow(),
++    )
++    db.add(job)
++    db.commit()
++    db.refresh(job)
++    return serialize_job(job, {}, set(), {}, True)
++
++
++@router.put("/jobs/{job_id}")
++def update_job(
++    job_id: int,
++    body: JobInput,
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(require_admin),
++):
++    check_job_input(body)
++    job = db.query(models.Job).filter(models.Job.id == job_id).first()
++    if not job:
++        raise HTTPException(status_code=404, detail="Job not found")
++
++    job.title = body.title.strip()
++    job.department = clean(body.department)
++    job.location = clean(body.location)
++    job.employment_type = body.employment_type
++    job.experience = clean(body.experience)
++    job.openings = body.openings
++    job.description = body.description.strip()
++    job.requirements = clean(body.requirements)
++    job.status = body.status
++    db.commit()
++    db.refresh(job)
++
++    counts, applied, referrals = job_context(db, [job], current_user)
++    return serialize_job(job, counts, applied, referrals, True)
++
++
++@router.post("/jobs/{job_id}/apply")
++def apply_to_job(
++    job_id: int,
++    body: ApplyRequest,
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(get_current_user),
++):
++    job = get_open_job(db, job_id)
++
++    already = (
++        db.query(models.JobApplication)
++        .filter(
++            models.JobApplication.job_id == job.id,
++            models.JobApplication.submitted_by_user_id == current_user.id,
++            models.JobApplication.kind == "Applied",
++        )
++        .first()
++    )
++    if already:
++        raise HTTPException(status_code=409, detail="You have already applied for this job")
++
++    employee = db.query(models.Employee).filter(models.Employee.user_id == current_user.id).first()
++    application = models.JobApplication(
++        job_id=job.id,
++        kind="Applied",
++        submitted_by_user_id=current_user.id,
++        candidate_name=current_user.name,
++        candidate_email=current_user.email,
++        candidate_phone=clean(body.phone) or (employee.phone if employee else None),
++        resume_url=check_resume_url(body.resume_url),
++        note=clean(body.note),
++        created_at=datetime.utcnow(),
++        updated_at=datetime.utcnow(),
++    )
++    db.add(application)
++    db.commit()
++    return {"message": "Application submitted"}
++
++
++@router.post("/jobs/{job_id}/refer")
++def refer_candidate(
++    job_id: int,
++    body: ReferRequest,
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(get_current_user),
++):
++    job = get_open_job(db, job_id)
++
++    email = body.candidate_email.strip().lower()
++    if not EMAIL_PATTERN.match(email):
++        raise HTTPException(status_code=422, detail="Enter a valid candidate email")
++    name = body.candidate_name.strip()
++    if not name:
++        raise HTTPException(status_code=422, detail="Enter the candidate's name")
++
++    duplicate = (
++        db.query(models.JobApplication)
++        .filter(
++            models.JobApplication.job_id == job.id,
++            func.lower(models.JobApplication.candidate_email) == email,
++        )
++        .first()
++    )
++    if duplicate:
++        raise HTTPException(
++            status_code=409,
++            detail="This candidate has already been referred or has applied for this job",
++        )
++
++    db.add(
++        models.JobApplication(
++            job_id=job.id,
++            kind="Referral",
++            submitted_by_user_id=current_user.id,
++            candidate_name=name,
++            candidate_email=email,
++            candidate_phone=clean(body.candidate_phone),
++            resume_url=check_resume_url(body.resume_url),
++            note=clean(body.note),
++            created_at=datetime.utcnow(),
++            updated_at=datetime.utcnow(),
++        )
++    )
++    db.commit()
++    return {"message": "Referral submitted"}
++
++
++# ---------------- My applications / referrals ----------------
++
++@router.get("/my")
++def my_applications(
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(get_current_user),
++):
++    rows = (
++        db.query(models.JobApplication, models.Job)
++        .join(models.Job, models.Job.id == models.JobApplication.job_id)
++        .filter(models.JobApplication.submitted_by_user_id == current_user.id)
++        .order_by(models.JobApplication.id.desc())
++        .all()
++    )
++    return [
++        {
++            "id": a.id,
++            "kind": a.kind,
++            "job_id": j.id,
++            "job_title": j.title,
++            "job_status": j.status,
++            "candidate_name": a.candidate_name,
++            "status": a.status,
++            "created_at": iso_utc(a.created_at),
++        }
++        for a, j in rows
++    ]
++
++
++# ---------------- HR: applications ----------------
++
++@router.get("/applications")
++def list_applications(
++    job_id: int | None = Query(default=None),
++    status: str | None = Query(default=None),
++    kind: str | None = Query(default=None),
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(require_admin),
++):
++    query = (
++        db.query(models.JobApplication, models.Job)
++        .join(models.Job, models.Job.id == models.JobApplication.job_id)
++    )
++    if job_id is not None:
++        query = query.filter(models.JobApplication.job_id == job_id)
++    if status in APPLICATION_STATUSES:
++        query = query.filter(models.JobApplication.status == status)
++    if kind in ("Applied", "Referral"):
++        query = query.filter(models.JobApplication.kind == kind)
++
++    rows = query.order_by(models.JobApplication.id.desc()).all()
++
++    user_ids = {a.submitted_by_user_id for a, _ in rows}
++    users = (
++        {u.id: u for u in db.query(models.User).filter(models.User.id.in_(user_ids))}
++        if user_ids
++        else {}
++    )
++    employees = (
++        {e.user_id: e for e in db.query(models.Employee).filter(models.Employee.user_id.in_(user_ids))}
++        if user_ids
++        else {}
++    )
++
++    result = []
++    for a, j in rows:
++        submitter = users.get(a.submitted_by_user_id)
++        emp = employees.get(a.submitted_by_user_id)
++        result.append(
++            {
++                "id": a.id,
++                "kind": a.kind,
++                "job_id": j.id,
++                "job_title": j.title,
++                "candidate_name": a.candidate_name,
++                "candidate_email": a.candidate_email,
++                "candidate_phone": a.candidate_phone,
++                "resume_url": a.resume_url,
++                "note": a.note,
++                "status": a.status,
++                "hr_notes": a.hr_notes,
++                "submitted_by": submitter.name if submitter else "Former employee",
++                "submitted_by_code": emp.employee_id if emp else None,
++                "created_at": iso_utc(a.created_at),
++            }
++        )
++    return result
++
++
++@router.patch("/applications/{application_id}")
++def update_application(
++    application_id: int,
++    body: ApplicationUpdate,
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(require_admin),
++):
++    if body.status not in APPLICATION_STATUSES:
++        raise HTTPException(
++            status_code=422, detail=f"Status must be one of: {', '.join(APPLICATION_STATUSES)}"
++        )
++    application = (
++        db.query(models.JobApplication)
++        .filter(models.JobApplication.id == application_id)
++        .first()
++    )
++    if not application:
++        raise HTTPException(status_code=404, detail="Application not found")
++
++    application.status = body.status
++    application.hr_notes = clean(body.hr_notes)
++    application.updated_at = datetime.utcnow()
++    db.commit()
++    return {"id": application.id, "status": application.status, "hr_notes": application.hr_notes}
+diff --git a/backend/app/main.py b/backend/app/main.py
+index 2ebb4fd..093073d 100644
+--- a/backend/app/main.py
++++ b/backend/app/main.py
+@@ -12,6 +12,9 @@ from app.database import engine, Base, get_db
+ from app import models, schemas
+ from app.attendance import router as attendance_router
+ from app.payroll import router as payroll_router
++from app.engage import router as engage_router
++from app.hiring import router as hiring_router
++from app.directory import router as directory_router
+ from app.auth import (
+     create_access_token,
+     get_current_user,
+@@ -25,6 +28,9 @@ Base.metadata.create_all(bind=engine)
+ app = FastAPI(title="HRMS API")
+ app.include_router(attendance_router)
+ app.include_router(payroll_router)
++app.include_router(engage_router)
++app.include_router(hiring_router)
++app.include_router(directory_router)
+ def require_admin(
+     current_user: models.User = Depends(get_current_user),
+ ):
+diff --git a/backend/app/models.py b/backend/app/models.py
+index 7e16d04..025e9ba 100644
+--- a/backend/app/models.py
++++ b/backend/app/models.py
+@@ -168,3 +168,93 @@ class Payslip(Base):
+ 
+     generated_at = Column(DateTime, default=datetime.utcnow)
+     finalized_at = Column(DateTime, nullable=True)
++
++
++# ---------------- Engage ----------------
++
++class Post(Base):
++    __tablename__ = "posts"
++
++    id = Column(Integer, primary_key=True, index=True)
++    author_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
++    kind = Column(String(20), nullable=False, default="post")  # post / poll / appreciation
++    content = Column(String(2000), nullable=False)
++    recipient_employee_id = Column(Integer, ForeignKey("employees.id"), nullable=True)
++    badge = Column(String(40), nullable=True)
++    created_at = Column(DateTime, default=datetime.utcnow, index=True)
++
++
++class PollOption(Base):
++    __tablename__ = "poll_options"
++
++    id = Column(Integer, primary_key=True, index=True)
++    post_id = Column(Integer, ForeignKey("posts.id"), nullable=False, index=True)
++    text = Column(String(100), nullable=False)
++    position = Column(Integer, nullable=False, default=0)
++
++
++class PollVote(Base):
++    __tablename__ = "poll_votes"
++    __table_args__ = (UniqueConstraint("post_id", "user_id", name="uq_poll_vote_user"),)
++
++    id = Column(Integer, primary_key=True, index=True)
++    post_id = Column(Integer, ForeignKey("posts.id"), nullable=False, index=True)
++    option_id = Column(Integer, ForeignKey("poll_options.id"), nullable=False)
++    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
++
++
++class PostLike(Base):
++    __tablename__ = "post_likes"
++    __table_args__ = (UniqueConstraint("post_id", "user_id", name="uq_post_like_user"),)
++
++    id = Column(Integer, primary_key=True, index=True)
++    post_id = Column(Integer, ForeignKey("posts.id"), nullable=False, index=True)
++    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
++
++
++class PostComment(Base):
++    __tablename__ = "post_comments"
++
++    id = Column(Integer, primary_key=True, index=True)
++    post_id = Column(Integer, ForeignKey("posts.id"), nullable=False, index=True)
++    author_id = Column(Integer, ForeignKey("users.id"), nullable=False)
++    content = Column(String(1000), nullable=False)
++    created_at = Column(DateTime, default=datetime.utcnow)
++
++
++# ---------------- Hiring ----------------
++
++class Job(Base):
++    __tablename__ = "jobs"
++
++    id = Column(Integer, primary_key=True, index=True)
++    title = Column(String(150), nullable=False)
++    department = Column(String(100), nullable=True)
++    location = Column(String(100), nullable=True)
++    employment_type = Column(String(30), nullable=False, default="Full-time")
++    experience = Column(String(50), nullable=True)
++    openings = Column(Integer, nullable=False, default=1)
++    description = Column(String(5000), nullable=False)
++    requirements = Column(String(3000), nullable=True)
++    status = Column(String(20), nullable=False, default="Open")  # Open / Closed
++    posted_by = Column(Integer, ForeignKey("users.id"), nullable=False)
++    created_at = Column(DateTime, default=datetime.utcnow)
++
++
++class JobApplication(Base):
++    """An employee applying themselves (kind=Applied) or referring someone (kind=Referral)."""
++    __tablename__ = "job_applications"
++
++    id = Column(Integer, primary_key=True, index=True)
++    job_id = Column(Integer, ForeignKey("jobs.id"), nullable=False, index=True)
++    kind = Column(String(20), nullable=False)
++    submitted_by_user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
++    candidate_name = Column(String(150), nullable=False)
++    candidate_email = Column(String(150), nullable=False)
++    candidate_phone = Column(String(30), nullable=True)
++    resume_url = Column(String(500), nullable=True)
++    note = Column(String(1000), nullable=True)
++    status = Column(String(20), nullable=False, default="New")
++    hr_notes = Column(String(1000), nullable=True)
++    created_at = Column(DateTime, default=datetime.utcnow)
++    updated_at = Column(DateTime, default=datetime.utcnow)
+diff --git a/frontend/src/App.css b/frontend/src/App.css
+index 1a63f43..57a9aaa 100644
+--- a/frontend/src/App.css
++++ b/frontend/src/App.css
+@@ -306,3 +306,41 @@ td { padding: 15px 10px; font-size: 11px; color: #656b7e; border-bottom: 1px sol
+ .check-row input { width: auto; }
+ .num { text-align: right; }
+ @media (max-width: 700px) { .slip-grid { grid-template-columns: 1fr; } }
++
++/* ---- Engage, hiring, directory ---- */
++.avatar-sm { width: 34px; height: 34px; border-radius: 50%; background: #e9e6ff; color: #5446c9; display: grid; place-items: center; font-size: 11px; font-weight: 700; flex: none; }
++.avatar-sm.small { width: 26px; height: 26px; font-size: 9px; }
++.feed { display: flex; flex-direction: column; gap: 16px; max-width: 760px; }
++.feed > .secondary-button { align-self: center; }
++.composer-input { width: 100%; min-height: 84px; border: 1px solid #e5e5ed; border-radius: 8px; padding: 12px; font: inherit; font-size: 13px; resize: vertical; box-sizing: border-box; }
++.poll-editor { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
++.poll-editor input { border: 1px solid #e5e5ed; border-radius: 7px; padding: 9px 11px; font-size: 12px; }
++.post-card { background: white; border: 1px solid #eeeef3; border-radius: 12px; padding: 18px; }
++.post-appreciation { background: #fffaf0; border-color: #f6e3bd; }
++.post-head { display: flex; align-items: center; gap: 11px; }
++.post-author { flex: 1; display: flex; flex-direction: column; }
++.post-author strong { font-size: 13px; color: #30354a; }
++.post-author small { font-size: 11px; color: #999daf; }
++.post-content { font-size: 13px; line-height: 1.55; color: #3d4256; white-space: pre-wrap; margin: 12px 0; word-break: break-word; }
++.appreciation-banner { margin-top: 12px; font-size: 12px; color: #6a5420; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
++.post-actions { display: flex; gap: 18px; border-top: 1px solid #f0f0f5; padding-top: 10px; }
++.post-actions .link-button { font-size: 12px; color: #70758a; }
++.post-actions .link-button.liked { color: #d65b68; }
++.poll { display: flex; flex-direction: column; gap: 8px; margin: 10px 0 14px; }
++.poll-option { position: relative; display: flex; justify-content: space-between; align-items: center; border: 1px solid #e5e5ed; border-radius: 8px; padding: 11px 13px; background: white; cursor: pointer; overflow: hidden; font-size: 12px; color: #30354a; text-align: left; }
++.poll-option:hover { border-color: #b9b1f5; }
++.poll-mine { border-color: #6558d9; }
++.poll-bar { position: absolute; inset: 0 auto 0 0; background: #eeebff; z-index: 0; transition: width 0.25s; }
++.poll-text, .poll-percent { position: relative; z-index: 1; }
++.poll-percent { color: #81869a; font-size: 11px; }
++.comments { margin-top: 12px; display: flex; flex-direction: column; gap: 10px; }
++.comment { display: flex; gap: 9px; align-items: flex-start; }
++.comment-body { flex: 1; font-size: 12px; }
++.comment-body p { margin: 2px 0 0; color: #3d4256; white-space: pre-wrap; word-break: break-word; }
++.comment-body small { color: #999daf; font-size: 10px; }
++.comment-form { display: flex; gap: 8px; }
++.comment-form input { flex: 1; border: 1px solid #e5e5ed; border-radius: 7px; padding: 9px 11px; font-size: 12px; }
++.job-detail { margin: 6px 0 14px; font-size: 12px; line-height: 1.6; color: #3d4256; }
++.job-detail h3 { font-size: 12px; margin: 12px 0 4px; color: #30354a; }
++.job-detail p { margin: 0; white-space: pre-wrap; }
++.employee-form textarea, .employee-form select { border: 1px solid #e5e5ed; border-radius: 7px; padding: 10px 11px; font: inherit; font-size: 12px; box-sizing: border-box; width: 100%; }
+diff --git a/frontend/src/App.tsx b/frontend/src/App.tsx
+index 0782cf4..772cb0b 100644
+--- a/frontend/src/App.tsx
++++ b/frontend/src/App.tsx
+@@ -8,6 +8,10 @@ import Attendance from "./pages/employee/Attendance";
+ import AttendanceOverview from "./pages/admin/AttendanceOverview";
+ import Payroll from "./pages/admin/Payroll";
+ import MyPayslips from "./pages/employee/MyPayslips";
++import Engage from "./pages/shared/Engage";
++import Jobs from "./pages/employee/Jobs";
++import Directory from "./pages/employee/Directory";
++import Hiring from "./pages/admin/Hiring";
+ import { getLeaveReviewQueue } from "./services/LeaveApi";
+ 
+ type AuthUser = {
+@@ -573,6 +577,27 @@ if (currentUser.role.toLowerCase() !== "admin") {
+   ₹ <span>My Payslips</span>
+ </div>
+ 
++<div
++  className={`nav-item ${activePage === "engage" ? "selected" : ""}`}
++  onClick={() => setActivePage("engage")}
++>
++  ♥ <span>Engage</span>
++</div>
++
++<div
++  className={`nav-item ${activePage === "hiring" ? "selected" : ""}`}
++  onClick={() => setActivePage("hiring")}
++>
++  ✦ <span>Hiring</span>
++</div>
++
++<div
++  className={`nav-item ${activePage === "directory" ? "selected" : ""}`}
++  onClick={() => setActivePage("directory")}
++>
++  ☰ <span>Directory</span>
++</div>
++
+ {canReviewLeaves && (
+   <div
+     className={`nav-item ${activePage === "team-lead-reviews" ? "selected" : ""}`}
+@@ -597,6 +622,12 @@ if (currentUser.role.toLowerCase() !== "admin") {
+       <main className="main-content">
+   {activePage === "attendance" ? (
+     <Attendance token={token!} />
++  ) : activePage === "engage" ? (
++    <Engage token={token!} />
++  ) : activePage === "hiring" ? (
++    <Jobs token={token!} />
++  ) : activePage === "directory" ? (
++    <Directory token={token!} />
+   ) : activePage === "payslips" ? (
+     <MyPayslips token={token!} />
+   ) : activePage === "apply-leave" ? (
+@@ -739,6 +770,18 @@ if (currentUser.role.toLowerCase() !== "admin") {
+           onClick={() => setActivePage("payroll")}
+         >
+           ₹ <span>Payroll</span>
++        </div>
++        <div
++          className={`nav-item ${activePage === "engage" ? "selected" : ""}`}
++          onClick={() => setActivePage("engage")}
++        >
++          ♥ <span>Engage</span>
++        </div>
++        <div
++          className={`nav-item ${activePage === "hiring" ? "selected" : ""}`}
++          onClick={() => setActivePage("hiring")}
++        >
++          ✦ <span>Hiring</span>
+         </div>
+           </>
+ )}
+@@ -772,6 +815,10 @@ if (currentUser.role.toLowerCase() !== "admin") {
+   <AttendanceOverview token={token!} />
+ ) : activePage === "payroll" ? (
+   <Payroll token={token!} />
++) : activePage === "engage" ? (
++  <Engage token={token!} />
++) : activePage === "hiring" ? (
++  <Hiring token={token!} />
+ ) : activePage === "leave-approvals" ? (
+   <LeaveApprovals token={token!} />
+ ) : activePage === "departments" ? (
+diff --git a/frontend/src/components/PostCard.tsx b/frontend/src/components/PostCard.tsx
+new file mode 100644
+index 0000000..3bac5ca
+--- /dev/null
++++ b/frontend/src/components/PostCard.tsx
+@@ -0,0 +1,183 @@
++import { useState } from "react";
++import {
++  addComment,
++  deleteComment,
++  deletePost,
++  getComments,
++  toggleLike,
++  votePoll,
++} from "../services/EngageApi";
++import type { EngagePost, PostComment } from "../types/Engage";
++import { initials, timeAgo } from "../utils/time";
++
++interface Props {
++  post: EngagePost;
++  token: string;
++  onChange: (post: EngagePost) => void;
++  onDeleted: (id: number) => void;
++}
++
++export default function PostCard({ post, token, onChange, onDeleted }: Props) {
++  const [showComments, setShowComments] = useState(false);
++  const [comments, setComments] = useState<PostComment[]>([]);
++  const [commentText, setCommentText] = useState("");
++  const [message, setMessage] = useState("");
++
++  async function run(action: () => Promise<void>) {
++    setMessage("");
++    try {
++      await action();
++    } catch (error) {
++      setMessage(error instanceof Error ? error.message : "Something went wrong");
++    }
++  }
++
++  const like = () =>
++    run(async () => {
++      const result = await toggleLike(token, post.id);
++      onChange({ ...post, liked_by_me: result.liked, like_count: result.like_count });
++    });
++
++  const vote = (optionId: number) =>
++    run(async () => {
++      onChange(await votePoll(token, post.id, optionId));
++    });
++
++  const remove = () =>
++    run(async () => {
++      if (!window.confirm("Delete this post?")) return;
++      await deletePost(token, post.id);
++      onDeleted(post.id);
++    });
++
++  const toggleComments = () =>
++    run(async () => {
++      if (!showComments) setComments(await getComments(token, post.id));
++      setShowComments(!showComments);
++    });
++
++  const submitComment = () =>
++    run(async () => {
++      const created = await addComment(token, post.id, commentText);
++      setComments((list) => [...list, created]);
++      setCommentText("");
++      onChange({ ...post, comment_count: post.comment_count + 1 });
++    });
++
++  const removeComment = (id: number) =>
++    run(async () => {
++      await deleteComment(token, id);
++      setComments((list) => list.filter((c) => c.id !== id));
++      onChange({ ...post, comment_count: Math.max(post.comment_count - 1, 0) });
++    });
++
++  return (
++    <article className={`post-card ${post.kind === "appreciation" ? "post-appreciation" : ""}`}>
++      <div className="post-head">
++        <div className="avatar-sm">{initials(post.author.name)}</div>
++        <div className="post-author">
++          <strong>{post.author.name}</strong>
++          <small>
++            {post.author.designation ? `${post.author.designation} · ` : ""}
++            {timeAgo(post.created_at)}
++          </small>
++        </div>
++        {post.can_delete && (
++          <button className="link-button danger" onClick={remove}>
++            Delete
++          </button>
++        )}
++      </div>
++
++      {post.kind === "appreciation" && post.recipient && (
++        <div className="appreciation-banner">
++          🎉 <strong>{post.author.name}</strong> appreciated <strong>{post.recipient.name}</strong>
++          {post.badge && <span className="pill pill-orange">{post.badge}</span>}
++        </div>
++      )}
++
++      {post.kind === "poll" && <span className="pill pill-blue">Poll</span>}
++      <p className="post-content">{post.content}</p>
++
++      {post.poll && (
++        <div className="poll">
++          {post.poll.options.map((option) => {
++            const percent =
++              post.poll!.total_votes > 0
++                ? Math.round((option.votes / post.poll!.total_votes) * 100)
++                : 0;
++            const mine = post.poll!.my_option_id === option.id;
++            return (
++              <button
++                key={option.id}
++                className={`poll-option ${mine ? "poll-mine" : ""}`}
++                onClick={() => vote(option.id)}
++              >
++                <span className="poll-bar" style={{ width: `${percent}%` }} />
++                <span className="poll-text">
++                  {mine ? "✓ " : ""}
++                  {option.text}
++                </span>
++                <span className="poll-percent">
++                  {percent}% · {option.votes}
++                </span>
++              </button>
++            );
++          })}
++          <small className="muted">
++            {post.poll.total_votes} vote{post.poll.total_votes === 1 ? "" : "s"} · you can change
++            your vote
++          </small>
++        </div>
++      )}
++
++      {message && <p className="error-message">{message}</p>}
++
++      <div className="post-actions">
++        <button className={`link-button ${post.liked_by_me ? "liked" : ""}`} onClick={like}>
++          {post.liked_by_me ? "♥" : "♡"} {post.like_count > 0 ? post.like_count : ""} Like
++        </button>
++        <button className="link-button" onClick={toggleComments}>
++          💬 {post.comment_count > 0 ? post.comment_count : ""} Comment
++        </button>
++      </div>
++
++      {showComments && (
++        <div className="comments">
++          {comments.map((comment) => (
++            <div key={comment.id} className="comment">
++              <div className="avatar-sm small">{initials(comment.author.name)}</div>
++              <div className="comment-body">
++                <strong>{comment.author.name}</strong> <small>{timeAgo(comment.created_at)}</small>
++                <p>{comment.content}</p>
++              </div>
++              {comment.can_delete && (
++                <button className="link-button danger" onClick={() => removeComment(comment.id)}>
++                  ×
++                </button>
++              )}
++            </div>
++          ))}
++          <div className="comment-form">
++            <input
++              value={commentText}
++              placeholder="Write a comment…"
++              maxLength={1000}
++              onChange={(e) => setCommentText(e.target.value)}
++              onKeyDown={(e) => {
++                if (e.key === "Enter" && commentText.trim()) submitComment();
++              }}
++            />
++            <button
++              className="primary-button"
++              disabled={!commentText.trim()}
++              onClick={submitComment}
++            >
++              Send
++            </button>
++          </div>
++        </div>
++      )}
++    </article>
++  );
++}
+diff --git a/frontend/src/components/StatusPill.tsx b/frontend/src/components/StatusPill.tsx
+new file mode 100644
+index 0000000..ef01e41
+--- /dev/null
++++ b/frontend/src/components/StatusPill.tsx
+@@ -0,0 +1,16 @@
++const COLORS: Record<string, string> = {
++  New: "pill-grey",
++  Shortlisted: "pill-blue",
++  Interviewing: "pill-orange",
++  Offered: "pill-blue",
++  Hired: "pill-green",
++  Rejected: "pill-red",
++  Open: "pill-green",
++  Closed: "pill-grey",
++  Applied: "pill-blue",
++  Referral: "pill-orange",
++};
++
++export default function StatusPill({ value }: { value: string }) {
++  return <span className={`pill ${COLORS[value] ?? "pill-grey"}`}>{value}</span>;
++}
+diff --git a/frontend/src/pages/admin/Hiring.tsx b/frontend/src/pages/admin/Hiring.tsx
+new file mode 100644
+index 0000000..3a568b8
+--- /dev/null
++++ b/frontend/src/pages/admin/Hiring.tsx
+@@ -0,0 +1,465 @@
++import { useEffect, useState } from "react";
++import StatusPill from "../../components/StatusPill";
++import {
++  createJob,
++  getApplications,
++  getHiringMeta,
++  getJobs,
++  updateApplication,
++  updateJob,
++} from "../../services/HiringApi";
++import type { Application, HiringMeta, Job, JobInput } from "../../types/Hiring";
++import { timeAgo } from "../../utils/time";
++
++interface Props {
++  token: string;
++}
++
++interface JobForm {
++  title: string;
++  department: string;
++  location: string;
++  employment_type: string;
++  experience: string;
++  openings: string;
++  description: string;
++  requirements: string;
++  status: "Open" | "Closed";
++}
++
++const EMPTY_FORM: JobForm = {
++  title: "",
++  department: "",
++  location: "",
++  employment_type: "Full-time",
++  experience: "",
++  openings: "1",
++  description: "",
++  requirements: "",
++  status: "Open",
++};
++
++function toJobInput(form: JobForm): JobInput {
++  const orNull = (v: string) => (v.trim() === "" ? null : v.trim());
++  return {
++    title: form.title.trim(),
++    department: orNull(form.department),
++    location: orNull(form.location),
++    employment_type: form.employment_type,
++    experience: orNull(form.experience),
++    openings: Math.max(1, Number(form.openings) || 1),
++    description: form.description.trim(),
++    requirements: orNull(form.requirements),
++    status: form.status,
++  };
++}
++
++function fromJob(job: Job): JobForm {
++  return {
++    title: job.title,
++    department: job.department ?? "",
++    location: job.location ?? "",
++    employment_type: job.employment_type,
++    experience: job.experience ?? "",
++    openings: String(job.openings),
++    description: job.description,
++    requirements: job.requirements ?? "",
++    status: job.status,
++  };
++}
++
++function ReviewPanel({
++  application,
++  statuses,
++  token,
++  onSaved,
++}: {
++  application: Application;
++  statuses: string[];
++  token: string;
++  onSaved: () => void;
++}) {
++  const [status, setStatus] = useState(application.status);
++  const [notes, setNotes] = useState(application.hr_notes ?? "");
++  const [message, setMessage] = useState("");
++
++  async function save() {
++    try {
++      await updateApplication(token, application.id, status, notes.trim() === "" ? null : notes.trim());
++      setMessage("");
++      onSaved();
++    } catch (error) {
++      setMessage(error instanceof Error ? error.message : "Could not save");
++    }
++  }
++
++  return (
++    <div className="employee-panel" style={{ marginTop: 20 }}>
++      <div className="panel-heading">
++        <div>
++          <h2>{application.candidate_name}</h2>
++          <p>
++            {application.job_title} ·{" "}
++            {application.kind === "Referral"
++              ? `Referred by ${application.submitted_by}`
++              : "Internal application"}
++          </p>
++        </div>
++        <StatusPill value={application.kind} />
++      </div>
++
++      <p className="muted">
++        <a href={`mailto:${application.candidate_email}`}>{application.candidate_email}</a>
++        {application.candidate_phone && <> · {application.candidate_phone}</>}
++        {application.resume_url && (
++          <>
++            {" · "}
++            <a href={application.resume_url} target="_blank" rel="noreferrer">
++              Resume
++            </a>
++          </>
++        )}
++      </p>
++      {application.note && <p>“{application.note}”</p>}
++
++      {message && <p className="error-message">{message}</p>}
++
++      <div className="inline-form">
++        <label>
++          Status
++          <select value={status} onChange={(e) => setStatus(e.target.value)}>
++            {statuses.map((s) => (
++              <option key={s} value={s}>{s}</option>
++            ))}
++          </select>
++        </label>
++        <label style={{ flex: 1, minWidth: 220 }}>
++          HR notes (only HR can see these)
++          <input value={notes} maxLength={1000} onChange={(e) => setNotes(e.target.value)} />
++        </label>
++        <button className="primary-button" onClick={save}>Save</button>
++      </div>
++    </div>
++  );
++}
++
++export default function Hiring({ token }: Props) {
++  const [tab, setTab] = useState<"jobs" | "applications">("jobs");
++  const [meta, setMeta] = useState<HiringMeta | null>(null);
++  const [jobs, setJobs] = useState<Job[]>([]);
++  const [applications, setApplications] = useState<Application[]>([]);
++  const [jobFilter, setJobFilter] = useState("");
++  const [statusFilter, setStatusFilter] = useState("");
++  const [kindFilter, setKindFilter] = useState("");
++  const [selectedId, setSelectedId] = useState<number | null>(null);
++  const [editing, setEditing] = useState<Job | "new" | null>(null);
++  const [form, setForm] = useState<JobForm>(EMPTY_FORM);
++  const [message, setMessage] = useState("");
++  const [formError, setFormError] = useState("");
++  const [reloadKey, setReloadKey] = useState(0);
++
++  useEffect(() => {
++    let active = true;
++    Promise.all([
++      getHiringMeta(token),
++      getJobs(token),
++      getApplications(
++        token,
++        jobFilter ? Number(jobFilter) : undefined,
++        statusFilter || undefined,
++        kindFilter || undefined,
++      ),
++    ])
++      .then(([metaData, jobList, applicationList]) => {
++        if (!active) return;
++        setMeta(metaData);
++        setJobs(jobList);
++        setApplications(applicationList);
++        setMessage("");
++      })
++      .catch((error) => {
++        if (active) setMessage(error instanceof Error ? error.message : "Could not load hiring data");
++      });
++    return () => {
++      active = false;
++    };
++  }, [token, jobFilter, statusFilter, kindFilter, reloadKey]);
++
++  function openEditor(job: Job | "new") {
++    setEditing(job);
++    setForm(job === "new" ? EMPTY_FORM : fromJob(job));
++    setFormError("");
++  }
++
++  async function saveJob() {
++    if (!editing) return;
++    try {
++      const body = toJobInput(form);
++      if (editing === "new") await createJob(token, body);
++      else await updateJob(token, editing.id, body);
++      setEditing(null);
++      setReloadKey((key) => key + 1);
++    } catch (error) {
++      setFormError(error instanceof Error ? error.message : "Could not save the job");
++    }
++  }
++
++  async function toggleStatus(job: Job) {
++    try {
++      await updateJob(token, job.id, {
++        ...toJobInput(fromJob(job)),
++        status: job.status === "Open" ? "Closed" : "Open",
++      });
++      setReloadKey((key) => key + 1);
++    } catch (error) {
++      setMessage(error instanceof Error ? error.message : "Could not update the job");
++    }
++  }
++
++  function setField<K extends keyof JobForm>(key: K, value: JobForm[K]) {
++    setForm((f) => ({ ...f, [key]: value }));
++  }
++
++  const selected = applications.find((a) => a.id === selectedId) ?? null;
++
++  return (
++    <section className="content-section">
++      <div className="page-header">
++        <div>
++          <span className="breadcrumb">Workspace / Hiring</span>
++          <h1>Hiring</h1>
++          <p>Post jobs, then review applications and employee referrals.</p>
++        </div>
++        <button className="primary-button" onClick={() => openEditor("new")}>
++          + Post a job
++        </button>
++      </div>
++
++      <div className="tab-row">
++        <button className={tab === "jobs" ? "primary-button" : "secondary-button"} onClick={() => setTab("jobs")}>
++          Jobs
++        </button>
++        <button
++          className={tab === "applications" ? "primary-button" : "secondary-button"}
++          onClick={() => setTab("applications")}
++        >
++          Applications & referrals
++        </button>
++      </div>
++
++      {message && <p className="error-message">{message}</p>}
++
++      {tab === "jobs" && (
++        <div className="employee-panel">
++          <div className="table-wrap">
++            <table>
++              <thead>
++                <tr>
++                  <th>JOB</th>
++                  <th>DEPARTMENT</th>
++                  <th>LOCATION</th>
++                  <th className="num">OPENINGS</th>
++                  <th className="num">APPLICATIONS</th>
++                  <th>STATUS</th>
++                  <th />
++                </tr>
++              </thead>
++              <tbody>
++                {jobs.map((job) => (
++                  <tr key={job.id}>
++                    <td>
++                      <strong>{job.title}</strong>
++                      <br />
++                      <small>
++                        {job.employment_type} · posted {timeAgo(job.created_at)}
++                      </small>
++                    </td>
++                    <td>{job.department ?? "—"}</td>
++                    <td>{job.location ?? "—"}</td>
++                    <td className="num">{job.openings}</td>
++                    <td className="num">
++                      <button
++                        className="link-button"
++                        onClick={() => {
++                          setJobFilter(String(job.id));
++                          setTab("applications");
++                        }}
++                      >
++                        {job.application_count ?? 0}
++                      </button>
++                    </td>
++                    <td><StatusPill value={job.status} /></td>
++                    <td>
++                      <button className="link-button" onClick={() => openEditor(job)}>Edit</button>{" "}
++                      <button className="link-button" onClick={() => toggleStatus(job)}>
++                        {job.status === "Open" ? "Close" : "Reopen"}
++                      </button>
++                    </td>
++                  </tr>
++                ))}
++                {jobs.length === 0 && (
++                  <tr>
++                    <td colSpan={7}>No jobs posted yet. Click “Post a job” to add one.</td>
++                  </tr>
++                )}
++              </tbody>
++            </table>
++          </div>
++        </div>
++      )}
++
++      {tab === "applications" && (
++        <>
++          <div className="tab-row" style={{ marginTop: 0 }}>
++            <select value={jobFilter} onChange={(e) => setJobFilter(e.target.value)}>
++              <option value="">All jobs</option>
++              {jobs.map((job) => (
++                <option key={job.id} value={job.id}>{job.title}</option>
++              ))}
++            </select>
++            <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
++              <option value="">All statuses</option>
++              {meta?.application_statuses.map((s) => (
++                <option key={s} value={s}>{s}</option>
++              ))}
++            </select>
++            <select value={kindFilter} onChange={(e) => setKindFilter(e.target.value)}>
++              <option value="">Applied + Referred</option>
++              <option value="Applied">Applied</option>
++              <option value="Referral">Referred</option>
++            </select>
++          </div>
++
++          <div className="employee-panel">
++            <div className="table-wrap">
++              <table>
++                <thead>
++                  <tr>
++                    <th>CANDIDATE</th>
++                    <th>JOB</th>
++                    <th>TYPE</th>
++                    <th>SUBMITTED BY</th>
++                    <th>STATUS</th>
++                    <th>WHEN</th>
++                    <th />
++                  </tr>
++                </thead>
++                <tbody>
++                  {applications.map((a) => (
++                    <tr key={a.id}>
++                      <td>
++                        <strong>{a.candidate_name}</strong>
++                        <br />
++                        <small>{a.candidate_email}</small>
++                      </td>
++                      <td>{a.job_title}</td>
++                      <td><StatusPill value={a.kind} /></td>
++                      <td>{a.submitted_by}</td>
++                      <td><StatusPill value={a.status} /></td>
++                      <td>{timeAgo(a.created_at)}</td>
++                      <td>
++                        <button className="link-button" onClick={() => setSelectedId(a.id)}>Review</button>
++                      </td>
++                    </tr>
++                  ))}
++                  {applications.length === 0 && (
++                    <tr>
++                      <td colSpan={7}>No applications match these filters.</td>
++                    </tr>
++                  )}
++                </tbody>
++              </table>
++            </div>
++          </div>
++
++          {selected && meta && (
++            <ReviewPanel
++              key={`${selected.id}-${selected.status}-${selected.hr_notes}`}
++              application={selected}
++              statuses={meta.application_statuses}
++              token={token}
++              onSaved={() => setReloadKey((key) => key + 1)}
++            />
++          )}
++        </>
++      )}
++
++      {editing && (
++        <div className="modal-backdrop">
++          <div className="employee-form">
++            <div className="form-heading">
++              <div>
++                <h2>{editing === "new" ? "Post a job" : "Edit job"}</h2>
++                <p>Employees can see open jobs, apply, and refer candidates.</p>
++              </div>
++              <button className="close-button" onClick={() => setEditing(null)}>×</button>
++            </div>
++
++            {formError && <p className="error-message">{formError}</p>}
++
++            <div className="form-grid">
++              <label style={{ gridColumn: "1 / -1" }}>
++                Job title
++                <input value={form.title} maxLength={150} onChange={(e) => setField("title", e.target.value)} />
++              </label>
++              <label>
++                Department
++                <input value={form.department} onChange={(e) => setField("department", e.target.value)} />
++              </label>
++              <label>
++                Location
++                <input value={form.location} onChange={(e) => setField("location", e.target.value)} />
++              </label>
++              <label>
++                Employment type
++                <select value={form.employment_type} onChange={(e) => setField("employment_type", e.target.value)}>
++                  {(meta?.employment_types ?? ["Full-time"]).map((t) => (
++                    <option key={t} value={t}>{t}</option>
++                  ))}
++                </select>
++              </label>
++              <label>
++                Experience
++                <input
++                  value={form.experience}
++                  placeholder="e.g. 2-4 years"
++                  onChange={(e) => setField("experience", e.target.value)}
++                />
++              </label>
++              <label>
++                Openings
++                <input type="number" min={1} value={form.openings} onChange={(e) => setField("openings", e.target.value)} />
++              </label>
++              <label>
++                Status
++                <select value={form.status} onChange={(e) => setField("status", e.target.value as "Open" | "Closed")}>
++                  <option value="Open">Open</option>
++                  <option value="Closed">Closed</option>
++                </select>
++              </label>
++              <label style={{ gridColumn: "1 / -1" }}>
++                Description
++                <textarea rows={4} value={form.description} maxLength={5000} onChange={(e) => setField("description", e.target.value)} />
++              </label>
++              <label style={{ gridColumn: "1 / -1" }}>
++                Requirements (optional)
++                <textarea rows={3} value={form.requirements} maxLength={3000} onChange={(e) => setField("requirements", e.target.value)} />
++              </label>
++            </div>
++
++            <div className="form-actions">
++              <button className="secondary-button" onClick={() => setEditing(null)}>Cancel</button>
++              <button
++                className="primary-button"
++                disabled={!form.title.trim() || !form.description.trim()}
++                onClick={saveJob}
++              >
++                {editing === "new" ? "Post job" : "Save changes"}
++              </button>
++            </div>
++          </div>
++        </div>
++      )}
++    </section>
++  );
++}
+diff --git a/frontend/src/pages/employee/Directory.tsx b/frontend/src/pages/employee/Directory.tsx
+new file mode 100644
+index 0000000..9c60c81
+--- /dev/null
++++ b/frontend/src/pages/employee/Directory.tsx
+@@ -0,0 +1,125 @@
++import { useEffect, useState } from "react";
++import { getDepartments, getDirectory } from "../../services/DirectoryApi";
++import type { DepartmentOption, DirectoryPerson } from "../../types/Directory";
++import { initials } from "../../utils/time";
++
++interface Props {
++  token: string;
++}
++
++export default function Directory({ token }: Props) {
++  const [people, setPeople] = useState<DirectoryPerson[] | null>(null);
++  const [departments, setDepartments] = useState<DepartmentOption[]>([]);
++  const [search, setSearch] = useState("");
++  const [departmentId, setDepartmentId] = useState("");
++  const [message, setMessage] = useState("");
++
++  useEffect(() => {
++    let active = true;
++    getDepartments(token)
++      .then((data) => active && setDepartments(data))
++      .catch(() => undefined);
++    return () => {
++      active = false;
++    };
++  }, [token]);
++
++  useEffect(() => {
++    let active = true;
++    const timer = setTimeout(() => {
++      getDirectory(token, search, departmentId ? Number(departmentId) : undefined)
++        .then((data) => {
++          if (!active) return;
++          setPeople(data);
++          setMessage("");
++        })
++        .catch((error) => {
++          if (active) setMessage(error instanceof Error ? error.message : "Could not load directory");
++        });
++    }, 250);
++    return () => {
++      active = false;
++      clearTimeout(timer);
++    };
++  }, [token, search, departmentId]);
++
++  return (
++    <section className="content-section">
++      <div className="page-header">
++        <div>
++          <span className="breadcrumb">Workspace / Directory</span>
++          <h1>People Directory</h1>
++          <p>Find and contact anyone in the company.</p>
++        </div>
++      </div>
++
++      <div className="tab-row">
++        <input
++          type="search"
++          value={search}
++          placeholder="Search by name, role, department or email"
++          style={{ minWidth: 300 }}
++          onChange={(e) => setSearch(e.target.value)}
++        />
++        <select value={departmentId} onChange={(e) => setDepartmentId(e.target.value)}>
++          <option value="">All departments</option>
++          {departments.map((d) => (
++            <option key={d.id} value={d.id}>
++              {d.name}
++            </option>
++          ))}
++        </select>
++        {people && <span className="muted">{people.length} people</span>}
++      </div>
++
++      {message && <p className="error-message">{message}</p>}
++
++      <div className="employee-panel">
++        <div className="table-wrap">
++          <table>
++            <thead>
++              <tr>
++                <th>EMPLOYEE</th>
++                <th>DEPARTMENT</th>
++                <th>EMAIL</th>
++                <th>PHONE</th>
++                <th>REPORTS TO</th>
++                <th>JOINED</th>
++              </tr>
++            </thead>
++            <tbody>
++              {people?.map((person) => (
++                <tr key={person.id}>
++                  <td>
++                    <div className="employee-cell">
++                      <div className="avatar-sm">{initials(person.name)}</div>
++                      <div>
++                        <strong>{person.name}</strong>
++                        <br />
++                        <small>
++                          {person.designation ?? "—"} · {person.employee_code}
++                        </small>
++                      </div>
++                    </div>
++                  </td>
++                  <td>{person.department ?? "—"}</td>
++                  <td>
++                    <a href={`mailto:${person.email}`}>{person.email}</a>
++                  </td>
++                  <td>{person.phone ?? "—"}</td>
++                  <td>{person.reports_to ?? "—"}</td>
++                  <td>{person.joining_date ?? "—"}</td>
++                </tr>
++              ))}
++              {people && people.length === 0 && (
++                <tr>
++                  <td colSpan={6}>No one matches your search.</td>
++                </tr>
++              )}
++            </tbody>
++          </table>
++        </div>
++      </div>
++    </section>
++  );
++}
+diff --git a/frontend/src/pages/employee/Jobs.tsx b/frontend/src/pages/employee/Jobs.tsx
+new file mode 100644
+index 0000000..473f15c
+--- /dev/null
++++ b/frontend/src/pages/employee/Jobs.tsx
+@@ -0,0 +1,329 @@
++import { useEffect, useState } from "react";
++import StatusPill from "../../components/StatusPill";
++import {
++  applyToJob,
++  getJobs,
++  getMyApplications,
++  referCandidate,
++} from "../../services/HiringApi";
++import type { Job, MyApplication } from "../../types/Hiring";
++import { timeAgo } from "../../utils/time";
++
++interface Props {
++  token: string;
++}
++
++type Modal = { kind: "apply" | "refer"; job: Job } | null;
++
++function blankToNull(value: string) {
++  return value.trim() === "" ? null : value.trim();
++}
++
++function ApplyForm({
++  job,
++  token,
++  onDone,
++  onClose,
++}: {
++  job: Job;
++  token: string;
++  onDone: (message: string) => void;
++  onClose: () => void;
++}) {
++  const [phone, setPhone] = useState("");
++  const [resume, setResume] = useState("");
++  const [note, setNote] = useState("");
++  const [error, setError] = useState("");
++
++  async function submit() {
++    try {
++      await applyToJob(token, job.id, {
++        phone: blankToNull(phone),
++        resume_url: blankToNull(resume),
++        note: blankToNull(note),
++      });
++      onDone(`You applied for ${job.title}.`);
++    } catch (e) {
++      setError(e instanceof Error ? e.message : "Could not apply");
++    }
++  }
++
++  return (
++    <div className="modal-backdrop">
++      <div className="employee-form">
++        <div className="form-heading">
++          <div>
++            <h2>Apply: {job.title}</h2>
++            <p>Your name and email are sent automatically.</p>
++          </div>
++          <button className="close-button" onClick={onClose}>×</button>
++        </div>
++        {error && <p className="error-message">{error}</p>}
++        <div className="form-grid">
++          <label>
++            Phone (optional)
++            <input value={phone} onChange={(e) => setPhone(e.target.value)} />
++          </label>
++          <label>
++            Resume link (optional)
++            <input
++              value={resume}
++              placeholder="https://drive.google.com/…"
++              onChange={(e) => setResume(e.target.value)}
++            />
++          </label>
++          <label style={{ gridColumn: "1 / -1" }}>
++            Why are you interested? (optional)
++            <textarea rows={3} value={note} maxLength={1000} onChange={(e) => setNote(e.target.value)} />
++          </label>
++        </div>
++        <div className="form-actions">
++          <button className="secondary-button" onClick={onClose}>Cancel</button>
++          <button className="primary-button" onClick={submit}>Submit application</button>
++        </div>
++      </div>
++    </div>
++  );
++}
++
++function ReferForm({
++  job,
++  token,
++  onDone,
++  onClose,
++}: {
++  job: Job;
++  token: string;
++  onDone: (message: string) => void;
++  onClose: () => void;
++}) {
++  const [name, setName] = useState("");
++  const [email, setEmail] = useState("");
++  const [phone, setPhone] = useState("");
++  const [resume, setResume] = useState("");
++  const [note, setNote] = useState("");
++  const [error, setError] = useState("");
++
++  async function submit() {
++    try {
++      await referCandidate(token, job.id, {
++        candidate_name: name,
++        candidate_email: email,
++        candidate_phone: blankToNull(phone),
++        resume_url: blankToNull(resume),
++        note: blankToNull(note),
++      });
++      onDone(`You referred ${name} for ${job.title}.`);
++    } catch (e) {
++      setError(e instanceof Error ? e.message : "Could not submit referral");
++    }
++  }
++
++  return (
++    <div className="modal-backdrop">
++      <div className="employee-form">
++        <div className="form-heading">
++          <div>
++            <h2>Refer a candidate: {job.title}</h2>
++            <p>HR will contact the candidate and you can track the status.</p>
++          </div>
++          <button className="close-button" onClick={onClose}>×</button>
++        </div>
++        {error && <p className="error-message">{error}</p>}
++        <div className="form-grid">
++          <label>
++            Candidate name
++            <input value={name} onChange={(e) => setName(e.target.value)} />
++          </label>
++          <label>
++            Candidate email
++            <input type="email" value={email} onChange={(e) => setEmail(e.target.value)} />
++          </label>
++          <label>
++            Phone (optional)
++            <input value={phone} onChange={(e) => setPhone(e.target.value)} />
++          </label>
++          <label>
++            Resume link (optional)
++            <input
++              value={resume}
++              placeholder="https://drive.google.com/…"
++              onChange={(e) => setResume(e.target.value)}
++            />
++          </label>
++          <label style={{ gridColumn: "1 / -1" }}>
++            How do you know them? (optional)
++            <textarea rows={3} value={note} maxLength={1000} onChange={(e) => setNote(e.target.value)} />
++          </label>
++        </div>
++        <div className="form-actions">
++          <button className="secondary-button" onClick={onClose}>Cancel</button>
++          <button
++            className="primary-button"
++            disabled={!name.trim() || !email.trim()}
++            onClick={submit}
++          >
++            Submit referral
++          </button>
++        </div>
++      </div>
++    </div>
++  );
++}
++
++export default function Jobs({ token }: Props) {
++  const [tab, setTab] = useState<"open" | "mine">("open");
++  const [jobs, setJobs] = useState<Job[] | null>(null);
++  const [mine, setMine] = useState<MyApplication[]>([]);
++  const [expanded, setExpanded] = useState<number | null>(null);
++  const [modal, setModal] = useState<Modal>(null);
++  const [message, setMessage] = useState("");
++  const [notice, setNotice] = useState("");
++  const [reloadKey, setReloadKey] = useState(0);
++
++  useEffect(() => {
++    let active = true;
++    Promise.all([getJobs(token), getMyApplications(token)])
++      .then(([jobList, myList]) => {
++        if (!active) return;
++        setJobs(jobList);
++        setMine(myList);
++        setMessage("");
++      })
++      .catch((error) => {
++        if (active) setMessage(error instanceof Error ? error.message : "Could not load jobs");
++      });
++    return () => {
++      active = false;
++    };
++  }, [token, reloadKey]);
++
++  function finished(text: string) {
++    setModal(null);
++    setNotice(text);
++    setReloadKey((key) => key + 1);
++  }
++
++  return (
++    <section className="content-section">
++      <div className="page-header">
++        <div>
++          <span className="breadcrumb">Workspace / Hiring</span>
++          <h1>Hiring</h1>
++          <p>Apply for open roles in the company, or refer someone you know.</p>
++        </div>
++      </div>
++
++      <div className="tab-row">
++        <button className={tab === "open" ? "primary-button" : "secondary-button"} onClick={() => setTab("open")}>
++          Open positions {jobs ? `(${jobs.length})` : ""}
++        </button>
++        <button className={tab === "mine" ? "primary-button" : "secondary-button"} onClick={() => setTab("mine")}>
++          My applications & referrals {mine.length > 0 ? `(${mine.length})` : ""}
++        </button>
++      </div>
++
++      {message && <p className="error-message">{message}</p>}
++      {notice && <p className="notice">{notice}</p>}
++
++      {tab === "open" && jobs && (
++        <div className="feed">
++          {jobs.length === 0 && (
++            <div className="employee-panel">
++              <p className="muted">There are no open positions right now. Check back soon!</p>
++            </div>
++          )}
++          {jobs.map((job) => (
++            <div key={job.id} className="employee-panel">
++              <div className="panel-heading">
++                <div>
++                  <h2>{job.title}</h2>
++                  <p>
++                    {[job.department, job.location, job.employment_type, job.experience]
++                      .filter(Boolean)
++                      .join(" · ")}
++                    {" · "}
++                    {job.openings} opening{job.openings === 1 ? "" : "s"} · posted {timeAgo(job.created_at)}
++                  </p>
++                </div>
++              </div>
++
++              {expanded === job.id && (
++                <div className="job-detail">
++                  <h3>About the role</h3>
++                  <p>{job.description}</p>
++                  {job.requirements && (
++                    <>
++                      <h3>Requirements</h3>
++                      <p>{job.requirements}</p>
++                    </>
++                  )}
++                </div>
++              )}
++
++              <div className="tab-row" style={{ marginBottom: 0 }}>
++                <button className="link-button" onClick={() => setExpanded(expanded === job.id ? null : job.id)}>
++                  {expanded === job.id ? "Hide details" : "View details"}
++                </button>
++                {job.applied_by_me ? (
++                  <span className="pill pill-green">✓ You applied</span>
++                ) : (
++                  <button className="primary-button" onClick={() => setModal({ kind: "apply", job })}>
++                    Apply
++                  </button>
++                )}
++                <button className="secondary-button" onClick={() => setModal({ kind: "refer", job })}>
++                  Refer a candidate
++                </button>
++                {job.my_referrals > 0 && (
++                  <span className="muted">You referred {job.my_referrals}</span>
++                )}
++              </div>
++            </div>
++          ))}
++        </div>
++      )}
++
++      {tab === "mine" && (
++        <div className="employee-panel">
++          <div className="table-wrap">
++            <table>
++              <thead>
++                <tr>
++                  <th>TYPE</th>
++                  <th>JOB</th>
++                  <th>CANDIDATE</th>
++                  <th>STATUS</th>
++                  <th>SUBMITTED</th>
++                </tr>
++              </thead>
++              <tbody>
++                {mine.map((a) => (
++                  <tr key={a.id}>
++                    <td><StatusPill value={a.kind} /></td>
++                    <td>{a.job_title}</td>
++                    <td>{a.candidate_name}</td>
++                    <td><StatusPill value={a.status} /></td>
++                    <td>{timeAgo(a.created_at)}</td>
++                  </tr>
++                ))}
++                {mine.length === 0 && (
++                  <tr>
++                    <td colSpan={5}>You haven't applied or referred anyone yet.</td>
++                  </tr>
++                )}
++              </tbody>
++            </table>
++          </div>
++        </div>
++      )}
++
++      {modal?.kind === "apply" && (
++        <ApplyForm job={modal.job} token={token} onDone={finished} onClose={() => setModal(null)} />
++      )}
++      {modal?.kind === "refer" && (
++        <ReferForm job={modal.job} token={token} onDone={finished} onClose={() => setModal(null)} />
++      )}
++    </section>
++  );
++}
+diff --git a/frontend/src/pages/shared/Engage.tsx b/frontend/src/pages/shared/Engage.tsx
+new file mode 100644
+index 0000000..af75ce8
+--- /dev/null
++++ b/frontend/src/pages/shared/Engage.tsx
+@@ -0,0 +1,223 @@
++import { useEffect, useState } from "react";
++import PostCard from "../../components/PostCard";
++import { getDirectory } from "../../services/DirectoryApi";
++import { createPost, getEngageMeta, getFeed } from "../../services/EngageApi";
++import type { DirectoryPerson } from "../../types/Directory";
++import type { EngagePost, NewPost } from "../../types/Engage";
++
++interface Props {
++  token: string;
++}
++
++type Mode = "post" | "poll" | "appreciation";
++
++function Composer({ token, onPosted }: { token: string; onPosted: () => void }) {
++  const [mode, setMode] = useState<Mode>("post");
++  const [content, setContent] = useState("");
++  const [options, setOptions] = useState(["", ""]);
++  const [recipient, setRecipient] = useState("");
++  const [badge, setBadge] = useState("");
++  const [people, setPeople] = useState<DirectoryPerson[]>([]);
++  const [badges, setBadges] = useState<string[]>([]);
++  const [message, setMessage] = useState("");
++  const [busy, setBusy] = useState(false);
++
++  useEffect(() => {
++    let active = true;
++    Promise.all([getDirectory(token), getEngageMeta(token)])
++      .then(([directory, meta]) => {
++        if (!active) return;
++        setPeople(directory);
++        setBadges(meta.badges);
++      })
++      .catch(() => undefined);
++    return () => {
++      active = false;
++    };
++  }, [token]);
++
++  async function submit() {
++    setBusy(true);
++    setMessage("");
++    const body: NewPost = { kind: mode, content };
++    if (mode === "poll") body.options = options.filter((o) => o.trim());
++    if (mode === "appreciation") {
++      body.recipient_employee_id = recipient ? Number(recipient) : undefined;
++      body.badge = badge || null;
++    }
++    try {
++      await createPost(token, body);
++      setContent("");
++      setOptions(["", ""]);
++      setRecipient("");
++      setBadge("");
++      onPosted();
++    } catch (error) {
++      setMessage(error instanceof Error ? error.message : "Could not post");
++    } finally {
++      setBusy(false);
++    }
++  }
++
++  const placeholder =
++    mode === "post"
++      ? "Share an update, idea or anything with the company…"
++      : mode === "poll"
++        ? "Ask a question…"
++        : "Say what they did that you appreciated…";
++
++  return (
++    <div className="employee-panel">
++      <div className="tab-row" style={{ marginTop: 0 }}>
++        {(
++          [
++            ["post", "✍ Post"],
++            ["poll", "📊 Poll"],
++            ["appreciation", "🎉 Appreciate"],
++          ] as [Mode, string][]
++        ).map(([id, label]) => (
++          <button
++            key={id}
++            className={mode === id ? "primary-button" : "secondary-button"}
++            onClick={() => setMode(id)}
++          >
++            {label}
++          </button>
++        ))}
++      </div>
++
++      {mode === "appreciation" && (
++        <div className="tab-row" style={{ marginTop: 0 }}>
++          <select value={recipient} onChange={(e) => setRecipient(e.target.value)}>
++            <option value="">Who do you want to appreciate?</option>
++            {people.map((person) => (
++              <option key={person.id} value={person.id}>
++                {person.name}
++                {person.designation ? ` · ${person.designation}` : ""}
++              </option>
++            ))}
++          </select>
++          <select value={badge} onChange={(e) => setBadge(e.target.value)}>
++            <option value="">Choose a badge (optional)</option>
++            {badges.map((b) => (
++              <option key={b} value={b}>
++                {b}
++              </option>
++            ))}
++          </select>
++        </div>
++      )}
++
++      <textarea
++        className="composer-input"
++        value={content}
++        maxLength={2000}
++        placeholder={placeholder}
++        onChange={(e) => setContent(e.target.value)}
++      />
++
++      {mode === "poll" && (
++        <div className="poll-editor">
++          {options.map((option, index) => (
++            <input
++              key={index}
++              value={option}
++              maxLength={100}
++              placeholder={`Option ${index + 1}`}
++              onChange={(e) =>
++                setOptions((list) => list.map((o, i) => (i === index ? e.target.value : o)))
++              }
++            />
++          ))}
++          {options.length < 6 && (
++            <button className="link-button" onClick={() => setOptions([...options, ""])}>
++              + Add option
++            </button>
++          )}
++        </div>
++      )}
++
++      {message && <p className="error-message">{message}</p>}
++
++      <div className="form-actions" style={{ marginTop: 12 }}>
++        <button className="primary-button" disabled={busy || !content.trim()} onClick={submit}>
++          {mode === "appreciation" ? "Send appreciation" : mode === "poll" ? "Post poll" : "Post"}
++        </button>
++      </div>
++    </div>
++  );
++}
++
++export default function Engage({ token }: Props) {
++  const [posts, setPosts] = useState<EngagePost[]>([]);
++  const [hasMore, setHasMore] = useState(false);
++  const [message, setMessage] = useState("");
++  const [reloadKey, setReloadKey] = useState(0);
++
++  useEffect(() => {
++    let active = true;
++    getFeed(token)
++      .then((data) => {
++        if (!active) return;
++        setPosts(data.posts);
++        setHasMore(data.has_more);
++        setMessage("");
++      })
++      .catch((error) => {
++        if (active) setMessage(error instanceof Error ? error.message : "Could not load the feed");
++      });
++    return () => {
++      active = false;
++    };
++  }, [token, reloadKey]);
++
++  async function loadMore() {
++    try {
++      const data = await getFeed(token, posts[posts.length - 1]?.id);
++      setPosts((list) => [...list, ...data.posts]);
++      setHasMore(data.has_more);
++    } catch (error) {
++      setMessage(error instanceof Error ? error.message : "Could not load more");
++    }
++  }
++
++  return (
++    <section className="content-section">
++      <div className="page-header">
++        <div>
++          <span className="breadcrumb">Workspace / Engage</span>
++          <h1>Engage</h1>
++          <p>Post updates, run polls and appreciate your colleagues.</p>
++        </div>
++      </div>
++
++      <div className="feed">
++        <Composer token={token} onPosted={() => setReloadKey((key) => key + 1)} />
++
++        {message && <p className="error-message">{message}</p>}
++
++        {posts.map((post) => (
++          <PostCard
++            key={post.id}
++            post={post}
++            token={token}
++            onChange={(updated) => setPosts((list) => list.map((p) => (p.id === updated.id ? updated : p)))}
++            onDeleted={(id) => setPosts((list) => list.filter((p) => p.id !== id))}
++          />
++        ))}
++
++        {posts.length === 0 && !message && (
++          <div className="employee-panel">
++            <p className="muted">Nothing here yet. Be the first to post something!</p>
++          </div>
++        )}
++
++        {hasMore && (
++          <button className="secondary-button" onClick={loadMore}>
++            Load more
++          </button>
++        )}
++      </div>
++    </section>
++  );
++}
+diff --git a/frontend/src/services/DirectoryApi.ts b/frontend/src/services/DirectoryApi.ts
+new file mode 100644
+index 0000000..eb403d7
+--- /dev/null
++++ b/frontend/src/services/DirectoryApi.ts
+@@ -0,0 +1,11 @@
++import { request } from "./http";
++
++export const getDirectory = (token: string, search = "", departmentId?: number) => {
++  const params = new URLSearchParams();
++  if (search.trim()) params.set("search", search.trim());
++  if (departmentId) params.set("department_id", String(departmentId));
++  const query = params.toString();
++  return request(`/directory${query ? `?${query}` : ""}`, token);
++};
++
++export const getDepartments = (token: string) => request("/departments", token);
+diff --git a/frontend/src/services/EngageApi.ts b/frontend/src/services/EngageApi.ts
+new file mode 100644
+index 0000000..e47d607
+--- /dev/null
++++ b/frontend/src/services/EngageApi.ts
+@@ -0,0 +1,34 @@
++import { request } from "./http";
++import type { NewPost } from "../types/Engage";
++
++export const getEngageMeta = (token: string) => request("/engage/meta", token);
++
++export const getFeed = (token: string, beforeId?: number) =>
++  request(`/engage/feed${beforeId ? `?before_id=${beforeId}` : ""}`, token);
++
++export const createPost = (token: string, body: NewPost) =>
++  request("/engage/posts", token, { method: "POST", body: JSON.stringify(body) });
++
++export const deletePost = (token: string, id: number) =>
++  request(`/engage/posts/${id}`, token, { method: "DELETE" });
++
++export const toggleLike = (token: string, id: number) =>
++  request(`/engage/posts/${id}/like`, token, { method: "POST" });
++
++export const votePoll = (token: string, id: number, optionId: number) =>
++  request(`/engage/posts/${id}/vote`, token, {
++    method: "POST",
++    body: JSON.stringify({ option_id: optionId }),
++  });
++
++export const getComments = (token: string, id: number) =>
++  request(`/engage/posts/${id}/comments`, token);
++
++export const addComment = (token: string, id: number, content: string) =>
++  request(`/engage/posts/${id}/comments`, token, {
++    method: "POST",
++    body: JSON.stringify({ content }),
++  });
++
++export const deleteComment = (token: string, id: number) =>
++  request(`/engage/comments/${id}`, token, { method: "DELETE" });
+diff --git a/frontend/src/services/HiringApi.ts b/frontend/src/services/HiringApi.ts
+new file mode 100644
+index 0000000..4ce9c77
+--- /dev/null
++++ b/frontend/src/services/HiringApi.ts
+@@ -0,0 +1,54 @@
++import { request } from "./http";
++import type { JobInput } from "../types/Hiring";
++
++const json = (body: unknown) => JSON.stringify(body);
++
++export const getHiringMeta = (token: string) => request("/hiring/meta", token);
++
++export const getJobs = (token: string) => request("/hiring/jobs", token);
++
++export const createJob = (token: string, body: JobInput) =>
++  request("/hiring/jobs", token, { method: "POST", body: json(body) });
++
++export const updateJob = (token: string, id: number, body: JobInput) =>
++  request(`/hiring/jobs/${id}`, token, { method: "PUT", body: json(body) });
++
++export const applyToJob = (
++  token: string,
++  id: number,
++  body: { phone: string | null; resume_url: string | null; note: string | null },
++) => request(`/hiring/jobs/${id}/apply`, token, { method: "POST", body: json(body) });
++
++export const referCandidate = (
++  token: string,
++  id: number,
++  body: {
++    candidate_name: string;
++    candidate_email: string;
++    candidate_phone: string | null;
++    resume_url: string | null;
++    note: string | null;
++  },
++) => request(`/hiring/jobs/${id}/refer`, token, { method: "POST", body: json(body) });
++
++export const getMyApplications = (token: string) => request("/hiring/my", token);
++
++export const getApplications = (token: string, jobId?: number, status?: string, kind?: string) => {
++  const params = new URLSearchParams();
++  if (jobId) params.set("job_id", String(jobId));
++  if (status) params.set("status", status);
++  if (kind) params.set("kind", kind);
++  const query = params.toString();
++  return request(`/hiring/applications${query ? `?${query}` : ""}`, token);
++};
++
++export const updateApplication = (
++  token: string,
++  id: number,
++  status: string,
++  hrNotes: string | null,
++) =>
++  request(`/hiring/applications/${id}`, token, {
++    method: "PATCH",
++    body: json({ status, hr_notes: hrNotes }),
++  });
+diff --git a/frontend/src/types/Directory.ts b/frontend/src/types/Directory.ts
+new file mode 100644
+index 0000000..c69655c
+--- /dev/null
++++ b/frontend/src/types/Directory.ts
+@@ -0,0 +1,17 @@
++export interface DirectoryPerson {
++  id: number;
++  employee_code: string;
++  name: string;
++  designation: string | null;
++  department: string | null;
++  email: string;
++  phone: string | null;
++  employment_type: string | null;
++  joining_date: string | null;
++  reports_to: string | null;
++}
++
++export interface DepartmentOption {
++  id: number;
++  name: string;
++}
+diff --git a/frontend/src/types/Engage.ts b/frontend/src/types/Engage.ts
+new file mode 100644
+index 0000000..86e9655
+--- /dev/null
++++ b/frontend/src/types/Engage.ts
+@@ -0,0 +1,41 @@
++export interface PollOption {
++  id: number;
++  text: string;
++  votes: number;
++}
++
++export interface EngagePost {
++  id: number;
++  kind: "post" | "poll" | "appreciation";
++  content: string;
++  badge: string | null;
++  created_at: string;
++  author: { id: number | null; name: string; designation: string | null };
++  recipient: { employee_id: number; name: string; designation: string | null } | null;
++  poll: { options: PollOption[]; total_votes: number; my_option_id: number | null } | null;
++  like_count: number;
++  liked_by_me: boolean;
++  comment_count: number;
++  can_delete: boolean;
++}
++
++export interface FeedResponse {
++  posts: EngagePost[];
++  has_more: boolean;
++}
++
++export interface PostComment {
++  id: number;
++  content: string;
++  created_at: string;
++  author: { id: number; name: string };
++  can_delete: boolean;
++}
++
++export interface NewPost {
++  kind: "post" | "poll" | "appreciation";
++  content: string;
++  options?: string[];
++  recipient_employee_id?: number;
++  badge?: string | null;
++}
+diff --git a/frontend/src/types/Hiring.ts b/frontend/src/types/Hiring.ts
+new file mode 100644
+index 0000000..0372c8e
+--- /dev/null
++++ b/frontend/src/types/Hiring.ts
+@@ -0,0 +1,61 @@
++export interface Job {
++  id: number;
++  title: string;
++  department: string | null;
++  location: string | null;
++  employment_type: string;
++  experience: string | null;
++  openings: number;
++  description: string;
++  requirements: string | null;
++  status: "Open" | "Closed";
++  created_at: string;
++  applied_by_me: boolean;
++  my_referrals: number;
++  application_count?: number;
++}
++
++export interface JobInput {
++  title: string;
++  department: string | null;
++  location: string | null;
++  employment_type: string;
++  experience: string | null;
++  openings: number;
++  description: string;
++  requirements: string | null;
++  status: "Open" | "Closed";
++}
++
++export interface MyApplication {
++  id: number;
++  kind: "Applied" | "Referral";
++  job_id: number;
++  job_title: string;
++  job_status: string;
++  candidate_name: string;
++  status: string;
++  created_at: string;
++}
++
++export interface Application {
++  id: number;
++  kind: "Applied" | "Referral";
++  job_id: number;
++  job_title: string;
++  candidate_name: string;
++  candidate_email: string;
++  candidate_phone: string | null;
++  resume_url: string | null;
++  note: string | null;
++  status: string;
++  hr_notes: string | null;
++  submitted_by: string;
++  submitted_by_code: string | null;
++  created_at: string;
++}
++
++export interface HiringMeta {
++  employment_types: string[];
++  application_statuses: string[];
++}
+diff --git a/frontend/src/utils/time.ts b/frontend/src/utils/time.ts
+new file mode 100644
+index 0000000..27d7c35
+--- /dev/null
++++ b/frontend/src/utils/time.ts
+@@ -0,0 +1,22 @@
++export function timeAgo(iso: string | null | undefined) {
++  if (!iso) return "";
++  const seconds = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
++  if (seconds < 60) return "just now";
++  const minutes = Math.floor(seconds / 60);
++  if (minutes < 60) return `${minutes}m ago`;
++  const hours = Math.floor(minutes / 60);
++  if (hours < 24) return `${hours}h ago`;
++  const days = Math.floor(hours / 24);
++  if (days < 7) return `${days}d ago`;
++  return new Date(iso).toLocaleDateString([], { day: "numeric", month: "short", year: "numeric" });
++}
++
++export function initials(name: string) {
++  return name
++    .split(" ")
++    .filter(Boolean)
++    .map((part) => part[0])
++    .join("")
++    .slice(0, 2)
++    .toUpperCase();
++}

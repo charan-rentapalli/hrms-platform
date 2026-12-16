@@ -8,6 +8,10 @@ import Attendance from "./pages/employee/Attendance";
 import AttendanceOverview from "./pages/admin/AttendanceOverview";
 import Payroll from "./pages/admin/Payroll";
 import MyPayslips from "./pages/employee/MyPayslips";
+import Engage from "./pages/shared/Engage";
+import Jobs from "./pages/employee/Jobs";
+import Directory from "./pages/employee/Directory";
+import Hiring from "./pages/admin/Hiring";
 import { getLeaveReviewQueue } from "./services/LeaveApi";
 
 type AuthUser = {
@@ -573,6 +577,27 @@ if (currentUser.role.toLowerCase() !== "admin") {
   ₹ <span>My Payslips</span>
 </div>
 
+<div
+  className={`nav-item ${activePage === "engage" ? "selected" : ""}`}
+  onClick={() => setActivePage("engage")}
+>
+  ♥ <span>Engage</span>
+</div>
+
+<div
+  className={`nav-item ${activePage === "hiring" ? "selected" : ""}`}
+  onClick={() => setActivePage("hiring")}
+>
+  ✦ <span>Hiring</span>
+</div>
+
+<div
+  className={`nav-item ${activePage === "directory" ? "selected" : ""}`}
+  onClick={() => setActivePage("directory")}
+>
+  ☰ <span>Directory</span>
+</div>
+
 {canReviewLeaves && (
   <div
     className={`nav-item ${activePage === "team-lead-reviews" ? "selected" : ""}`}
@@ -597,6 +622,12 @@ if (currentUser.role.toLowerCase() !== "admin") {
       <main className="main-content">
   {activePage === "attendance" ? (
     <Attendance token={token!} />
+  ) : activePage === "engage" ? (
+    <Engage token={token!} />
+  ) : activePage === "hiring" ? (
+    <Jobs token={token!} />
+  ) : activePage === "directory" ? (
+    <Directory token={token!} />
   ) : activePage === "payslips" ? (
     <MyPayslips token={token!} />
   ) : activePage === "apply-leave" ? (
@@ -740,6 +771,18 @@ if (currentUser.role.toLowerCase() !== "admin") {
         >
           ₹ <span>Payroll</span>
         </div>
+        <div
+          className={`nav-item ${activePage === "engage" ? "selected" : ""}`}
+          onClick={() => setActivePage("engage")}
+        >
+          ♥ <span>Engage</span>
+        </div>
+        <div
+          className={`nav-item ${activePage === "hiring" ? "selected" : ""}`}
+          onClick={() => setActivePage("hiring")}
+        >
+          ✦ <span>Hiring</span>
+        </div>
           </>
 )}
 
@@ -772,6 +815,10 @@ if (currentUser.role.toLowerCase() !== "admin") {
   <AttendanceOverview token={token!} />
 ) : activePage === "payroll" ? (
   <Payroll token={token!} />
+) : activePage === "engage" ? (
+  <Engage token={token!} />
+) : activePage === "hiring" ? (
+  <Hiring token={token!} />
 ) : activePage === "leave-approvals" ? (
   <LeaveApprovals token={token!} />
 ) : activePage === "departments" ? (

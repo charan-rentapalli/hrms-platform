@@ -168,3 +168,93 @@ class Payslip(Base):
 
     generated_at = Column(DateTime, default=datetime.utcnow)
     finalized_at = Column(DateTime, nullable=True)
+
+
+# ---------------- Engage ----------------
+
+class Post(Base):
+    __tablename__ = "posts"
+
+    id = Column(Integer, primary_key=True, index=True)
+    author_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    kind = Column(String(20), nullable=False, default="post")  # post / poll / appreciation
+    content = Column(String(2000), nullable=False)
+    recipient_employee_id = Column(Integer, ForeignKey("employees.id"), nullable=True)
+    badge = Column(String(40), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+
+
+class PollOption(Base):
+    __tablename__ = "poll_options"
+
+    id = Column(Integer, primary_key=True, index=True)
+    post_id = Column(Integer, ForeignKey("posts.id"), nullable=False, index=True)
+    text = Column(String(100), nullable=False)
+    position = Column(Integer, nullable=False, default=0)
+
+
+class PollVote(Base):
+    __tablename__ = "poll_votes"
+    __table_args__ = (UniqueConstraint("post_id", "user_id", name="uq_poll_vote_user"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    post_id = Column(Integer, ForeignKey("posts.id"), nullable=False, index=True)
+    option_id = Column(Integer, ForeignKey("poll_options.id"), nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+
+
+class PostLike(Base):
+    __tablename__ = "post_likes"
+    __table_args__ = (UniqueConstraint("post_id", "user_id", name="uq_post_like_user"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    post_id = Column(Integer, ForeignKey("posts.id"), nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+
+
+class PostComment(Base):
+    __tablename__ = "post_comments"
+
+    id = Column(Integer, primary_key=True, index=True)
+    post_id = Column(Integer, ForeignKey("posts.id"), nullable=False, index=True)
+    author_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    content = Column(String(1000), nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+# ---------------- Hiring ----------------
+
+class Job(Base):
+    __tablename__ = "jobs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    title = Column(String(150), nullable=False)
+    department = Column(String(100), nullable=True)
+    location = Column(String(100), nullable=True)
+    employment_type = Column(String(30), nullable=False, default="Full-time")
+    experience = Column(String(50), nullable=True)
+    openings = Column(Integer, nullable=False, default=1)
+    description = Column(String(5000), nullable=False)
+    requirements = Column(String(3000), nullable=True)
+    status = Column(String(20), nullable=False, default="Open")  # Open / Closed
+    posted_by = Column(Integer, ForeignKey("users.id"), nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class JobApplication(Base):
+    """An employee applying themselves (kind=Applied) or referring someone (kind=Referral)."""
+    __tablename__ = "job_applications"
+
+    id = Column(Integer, primary_key=True, index=True)
+    job_id = Column(Integer, ForeignKey("jobs.id"), nullable=False, index=True)
+    kind = Column(String(20), nullable=False)
+    submitted_by_user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    candidate_name = Column(String(150), nullable=False)
+    candidate_email = Column(String(150), nullable=False)
+    candidate_phone = Column(String(30), nullable=True)
+    resume_url = Column(String(500), nullable=True)
+    note = Column(String(1000), nullable=True)
+    status = Column(String(20), nullable=False, default="New")
+    hr_notes = Column(String(1000), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow)

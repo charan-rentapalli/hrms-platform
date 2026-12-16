@@ -12,6 +12,9 @@ from app.database import engine, Base, get_db
 from app import models, schemas
 from app.attendance import router as attendance_router
 from app.payroll import router as payroll_router
+from app.engage import router as engage_router
+from app.hiring import router as hiring_router
+from app.directory import router as directory_router
 from app.auth import (
     create_access_token,
     get_current_user,
@@ -25,6 +28,9 @@ Base.metadata.create_all(bind=engine)
 app = FastAPI(title="HRMS API")
 app.include_router(attendance_router)
 app.include_router(payroll_router)
+app.include_router(engage_router)
+app.include_router(hiring_router)
+app.include_router(directory_router)
 def require_admin(
     current_user: models.User = Depends(get_current_user),
 ):

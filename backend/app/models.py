@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Date, DateTime, Boolean, ForeignKey, UniqueConstraint
+from sqlalchemy import Column, Integer, String, Date, DateTime, Boolean, Float, ForeignKey, UniqueConstraint
 from datetime import datetime
 from app.database import Base
 
@@ -83,11 +83,9 @@ class LeaveApplication(Base):
     applied_at = Column(DateTime, default=datetime.utcnow)
 
 
-class Attendance(Base):
-    __tablename__ = "attendance"
-    __table_args__ = (
-        UniqueConstraint("employee_id", "work_date", name="uq_attendance_employee_date"),
-    )
+class AttendanceSession(Base):
+    """One check-in/check-out pair. An employee can have many per day (breaks)."""
+    __tablename__ = "attendance_sessions"
 
     id = Column(Integer, primary_key=True, index=True)
     employee_id = Column(Integer, ForeignKey("employees.id"), nullable=False, index=True)
@@ -95,3 +93,78 @@ class Attendance(Base):
     check_in = Column(DateTime, nullable=False)
     check_out = Column(DateTime, nullable=True)
     work_mode = Column(String(20), nullable=False, default="Office")
+
+
+class Holiday(Base):
+    __tablename__ = "holidays"
+
+    id = Column(Integer, primary_key=True, index=True)
+    holiday_date = Column(Date, unique=True, nullable=False, index=True)
+    name = Column(String(150), nullable=False)
+
+
+class SalaryStructure(Base):
+    """Monthly salary components for one employee."""
+    __tablename__ = "salary_structures"
+
+    id = Column(Integer, primary_key=True, index=True)
+    employee_id = Column(Integer, ForeignKey("employees.id"), unique=True, nullable=False)
+    basic = Column(Float, nullable=False, default=0)
+    hra = Column(Float, nullable=False, default=0)
+    special_allowance = Column(Float, nullable=False, default=0)
+    other_allowance = Column(Float, nullable=False, default=0)
+    pf_enabled = Column(Boolean, nullable=False, default=True)
+    pf_on_actual_wages = Column(Boolean, nullable=False, default=False)
+    tds_monthly_override = Column(Float, nullable=True)
+    updated_at = Column(DateTime, default=datetime.utcnow)
+
+
+class Payslip(Base):
+    __tablename__ = "payslips"
+    __table_args__ = (
+        UniqueConstraint("employee_id", "month", name="uq_payslip_employee_month"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    employee_id = Column(Integer, ForeignKey("employees.id"), nullable=False, index=True)
+    month = Column(String(7), nullable=False, index=True)  # YYYY-MM
+    status = Column(String(20), nullable=False, default="Draft")  # Draft / Finalized
+
+    # Attendance summary
+    month_days = Column(Integer, nullable=False, default=0)
+    working_days = Column(Integer, nullable=False, default=0)
+    pre_joining_days = Column(Integer, nullable=False, default=0)
+    days_present = Column(Float, nullable=False, default=0)
+    paid_leave_days = Column(Float, nullable=False, default=0)
+    lop_days = Column(Float, nullable=False, default=0)
+    paid_days = Column(Float, nullable=False, default=0)
+    missed_checkouts = Column(Integer, nullable=False, default=0)
+
+    # Earnings
+    basic = Column(Float, nullable=False, default=0)
+    hra = Column(Float, nullable=False, default=0)
+    special_allowance = Column(Float, nullable=False, default=0)
+    other_allowance = Column(Float, nullable=False, default=0)
+    other_earnings = Column(Float, nullable=False, default=0)
+    gross_earnings = Column(Float, nullable=False, default=0)
+
+    # Deductions
+    pf_wages = Column(Float, nullable=False, default=0)
+    pf_employee = Column(Float, nullable=False, default=0)
+    esi_employee = Column(Float, nullable=False, default=0)
+    professional_tax = Column(Float, nullable=False, default=0)
+    tds = Column(Float, nullable=False, default=0)
+    other_deductions = Column(Float, nullable=False, default=0)
+    total_deductions = Column(Float, nullable=False, default=0)
+    net_pay = Column(Float, nullable=False, default=0)
+
+    # Employer contributions (cost to company, not deducted from the employee)
+    pf_employer = Column(Float, nullable=False, default=0)
+    esi_employer = Column(Float, nullable=False, default=0)
+
+    # HR adjustments, kept so a re-run does not lose them
+    lop_override = Column(Float, nullable=True)
+    remarks = Column(String(500), nullable=True)
+
+    generated_at = Column(DateTime, default=datetime.utcnow)
+    finalized_at = Column(DateTime, nullable=True)

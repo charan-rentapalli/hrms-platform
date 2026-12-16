@@ -1,7 +1,7 @@
 import os
 import re
 from calendar import monthrange
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -54,35 +54,90 @@ def parse_month(month: str | None) -> tuple[date, date]:
     return date(year, mon, 1), date(year, mon, monthrange(year, mon)[1])
 
 
-def hours_between(record: models.Attendance) -> float | None:
-    if record.check_out is None:
-        return None
-    seconds = (record.check_out - record.check_in).total_seconds()
-    return round(max(seconds, 0) / 3600, 2)
+# ---------------- Session maths (shared with payroll) ----------------
 
-
-def serialize(record: models.Attendance | None):
-    if record is None:
-        return None
+def serialize_session(s: models.AttendanceSession) -> dict:
+    hours = None
+    if s.check_out is not None:
+        hours = round(max((s.check_out - s.check_in).total_seconds(), 0) / 3600, 2)
     return {
-        "id": record.id,
-        "employee_id": record.employee_id,
-        "work_date": record.work_date,
-        "check_in": record.check_in,
-        "check_out": record.check_out,
-        "work_mode": record.work_mode,
-        "hours_worked": hours_between(record),
+        "id": s.id,
+        "check_in": s.check_in,
+        "check_out": s.check_out,
+        "work_mode": s.work_mode,
+        "hours": hours,
     }
 
 
-def todays_record(db: Session, employee_id: int) -> models.Attendance | None:
+def summarize_day(
+    day_sessions: list[models.AttendanceSession], now: datetime
+) -> dict:
+    """Combine all sessions of one day into worked time, break time and status."""
+    sessions = sorted(day_sessions, key=lambda s: s.check_in)
+    work_date = sessions[0].work_date
+    is_today = work_date == now.date()
+
+    worked_seconds = 0.0
+    break_seconds = 0.0
+    open_session = None
+
+    for index, s in enumerate(sessions):
+        if s.check_out is None:
+            open_session = s
+            if is_today:
+                worked_seconds += max((now - s.check_in).total_seconds(), 0)
+        else:
+            worked_seconds += max((s.check_out - s.check_in).total_seconds(), 0)
+
+        if index > 0:
+            previous = sessions[index - 1]
+            if previous.check_out is not None:
+                break_seconds += max((s.check_in - previous.check_out).total_seconds(), 0)
+
+    closed_outs = [s.check_out for s in sessions if s.check_out is not None]
+    modes = sorted({s.work_mode for s in sessions})
+
+    return {
+        "work_date": work_date,
+        "first_check_in": sessions[0].check_in,
+        "last_check_out": max(closed_outs) if (closed_outs and open_session is None) else None,
+        "worked_hours": round(worked_seconds / 3600, 2),
+        "break_minutes": int(round(break_seconds / 60)),
+        "session_count": len(sessions),
+        "work_mode": modes[0] if len(modes) == 1 else "Mixed",
+        "working_now": open_session is not None and is_today,
+        "missed_checkout": open_session is not None and not is_today,
+        "sessions": [serialize_session(s) for s in sessions],
+    }
+
+
+def load_day_summaries(
+    db: Session, employee_id: int | None, start: date, end: date, now: datetime
+) -> dict[tuple[int, date], dict]:
+    """Day summaries keyed by (employee_id, date). employee_id=None loads everyone."""
+    query = db.query(models.AttendanceSession).filter(
+        models.AttendanceSession.work_date >= start,
+        models.AttendanceSession.work_date <= end,
+    )
+    if employee_id is not None:
+        query = query.filter(models.AttendanceSession.employee_id == employee_id)
+
+    grouped: dict[tuple[int, date], list[models.AttendanceSession]] = {}
+    for s in query.all():
+        grouped.setdefault((s.employee_id, s.work_date), []).append(s)
+
+    return {key: summarize_day(items, now) for key, items in grouped.items()}
+
+
+def todays_sessions(db: Session, employee_id: int, today: date):
     return (
-        db.query(models.Attendance)
+        db.query(models.AttendanceSession)
         .filter(
-            models.Attendance.employee_id == employee_id,
-            models.Attendance.work_date == now_local().date(),
+            models.AttendanceSession.employee_id == employee_id,
+            models.AttendanceSession.work_date == today,
         )
-        .first()
+        .order_by(models.AttendanceSession.check_in)
+        .all()
     )
 
 
@@ -94,24 +149,29 @@ def check_in(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
+    """Start work, or resume after a break."""
     employee = get_my_employee(db, current_user)
 
     if body.work_mode not in WORK_MODES:
         raise HTTPException(status_code=422, detail="Work mode must be Office or WFH")
-    if todays_record(db, employee.id):
-        raise HTTPException(status_code=409, detail="You have already checked in today")
 
     now = now_local()
-    record = models.Attendance(
-        employee_id=employee.id,
-        work_date=now.date(),
-        check_in=now,
-        work_mode=body.work_mode,
+    sessions = todays_sessions(db, employee.id, now.date())
+    if any(s.check_out is None for s in sessions):
+        raise HTTPException(
+            status_code=409, detail="You are already checked in. Check out first."
+        )
+
+    db.add(
+        models.AttendanceSession(
+            employee_id=employee.id,
+            work_date=now.date(),
+            check_in=now,
+            work_mode=body.work_mode,
+        )
     )
-    db.add(record)
     db.commit()
-    db.refresh(record)
-    return serialize(record)
+    return get_today(db=db, current_user=current_user)
 
 
 @router.post("/check-out")
@@ -119,18 +179,20 @@ def check_out(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
+    """End work, or start a break."""
     employee = get_my_employee(db, current_user)
-    record = todays_record(db, employee.id)
+    now = now_local()
 
-    if not record:
-        raise HTTPException(status_code=409, detail="You have not checked in today")
-    if record.check_out is not None:
-        raise HTTPException(status_code=409, detail="You have already checked out today")
+    open_session = next(
+        (s for s in todays_sessions(db, employee.id, now.date()) if s.check_out is None),
+        None,
+    )
+    if not open_session:
+        raise HTTPException(status_code=409, detail="You are not checked in right now")
 
-    record.check_out = now_local()
+    open_session.check_out = now
     db.commit()
-    db.refresh(record)
-    return serialize(record)
+    return get_today(db=db, current_user=current_user)
 
 
 @router.get("/today")
@@ -139,7 +201,24 @@ def get_today(
     current_user: models.User = Depends(get_current_user),
 ):
     employee = get_my_employee(db, current_user)
-    return serialize(todays_record(db, employee.id))
+    now = now_local()
+    sessions = todays_sessions(db, employee.id, now.date())
+
+    if not sessions:
+        return {
+            "date": now.date(),
+            "status": "not_started",
+            "worked_hours": 0,
+            "break_minutes": 0,
+            "session_count": 0,
+            "first_check_in": None,
+            "sessions": [],
+        }
+
+    summary = summarize_day(sessions, now)
+    summary["date"] = now.date()
+    summary["status"] = "working" if summary["working_now"] else "checked_out"
+    return summary
 
 
 @router.get("/me")
@@ -151,30 +230,18 @@ def get_my_attendance(
     employee = get_my_employee(db, current_user)
     start, end = parse_month(month)
 
-    records = (
-        db.query(models.Attendance)
-        .filter(
-            models.Attendance.employee_id == employee.id,
-            models.Attendance.work_date >= start,
-            models.Attendance.work_date <= end,
-        )
-        .order_by(models.Attendance.work_date.desc())
-        .all()
-    )
+    summaries = load_day_summaries(db, employee.id, start, end, now_local())
+    days = sorted(summaries.values(), key=lambda d: d["work_date"], reverse=True)
 
-    today = now_local().date()
     return {
         "month": f"{start.year:04d}-{start.month:02d}",
         "summary": {
-            "days_present": len(records),
-            "wfh_days": sum(1 for r in records if r.work_mode == "WFH"),
-            "total_hours": round(sum(hours_between(r) or 0 for r in records), 2),
-            # Days with a check-in but no check-out (today is excluded, still in progress)
-            "missed_checkouts": sum(
-                1 for r in records if r.check_out is None and r.work_date < today
-            ),
+            "days_present": len(days),
+            "wfh_days": sum(1 for d in days if d["work_mode"] == "WFH"),
+            "total_hours": round(sum(d["worked_hours"] for d in days), 2),
+            "missed_checkouts": sum(1 for d in days if d["missed_checkout"]),
         },
-        "records": [serialize(r) for r in records],
+        "days": days,
     }
 
 
@@ -186,7 +253,8 @@ def get_daily_attendance(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(require_admin),
 ):
-    day = day or now_local().date()
+    now = now_local()
+    day = day or now.date()
 
     employees = (
         db.query(models.Employee)
@@ -194,10 +262,7 @@ def get_daily_attendance(
         .order_by(models.Employee.employee_id)
         .all()
     )
-    records = {
-        r.employee_id: r
-        for r in db.query(models.Attendance).filter(models.Attendance.work_date == day)
-    }
+    summaries = load_day_summaries(db, None, day, day, now)
     on_leave = {
         a.employee_id
         for a in db.query(models.LeaveApplication).filter(
@@ -209,8 +274,8 @@ def get_daily_attendance(
 
     rows = []
     for emp in employees:
-        record = records.get(emp.id)
-        if record:
+        summary = summaries.get((emp.id, day))
+        if summary:
             status = "Present"
         elif emp.id in on_leave:
             status = "On Leave"
@@ -222,10 +287,13 @@ def get_daily_attendance(
                 "employee_code": emp.employee_id,
                 "name": f"{emp.first_name} {emp.last_name}",
                 "status": status,
-                "check_in": record.check_in if record else None,
-                "check_out": record.check_out if record else None,
-                "work_mode": record.work_mode if record else None,
-                "hours_worked": hours_between(record) if record else None,
+                "first_check_in": summary["first_check_in"] if summary else None,
+                "last_check_out": summary["last_check_out"] if summary else None,
+                "worked_hours": summary["worked_hours"] if summary else None,
+                "break_minutes": summary["break_minutes"] if summary else None,
+                "session_count": summary["session_count"] if summary else 0,
+                "work_mode": summary["work_mode"] if summary else None,
+                "working_now": summary["working_now"] if summary else False,
             }
         )
 
@@ -254,18 +322,11 @@ def get_monthly_summary(
         .order_by(models.Employee.employee_id)
         .all()
     )
-    records = (
-        db.query(models.Attendance)
-        .filter(
-            models.Attendance.work_date >= start,
-            models.Attendance.work_date <= end,
-        )
-        .all()
-    )
+    summaries = load_day_summaries(db, None, start, end, now_local())
 
-    by_employee: dict[int, list[models.Attendance]] = {}
-    for r in records:
-        by_employee.setdefault(r.employee_id, []).append(r)
+    by_employee: dict[int, list[dict]] = {}
+    for (employee_id, _), summary in summaries.items():
+        by_employee.setdefault(employee_id, []).append(summary)
 
     rows = []
     for emp in employees:
@@ -276,8 +337,9 @@ def get_monthly_summary(
                 "employee_code": emp.employee_id,
                 "name": f"{emp.first_name} {emp.last_name}",
                 "days_present": len(mine),
-                "wfh_days": sum(1 for r in mine if r.work_mode == "WFH"),
-                "total_hours": round(sum(hours_between(r) or 0 for r in mine), 2),
+                "wfh_days": sum(1 for d in mine if d["work_mode"] == "WFH"),
+                "total_hours": round(sum(d["worked_hours"] for d in mine), 2),
+                "missed_checkouts": sum(1 for d in mine if d["missed_checkout"]),
             }
         )
 

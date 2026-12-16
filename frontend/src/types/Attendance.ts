@@ -1,11 +1,27 @@
-export interface AttendanceRecord {
+export interface AttendanceSession {
   id: number;
-  employee_id: number;
-  work_date: string;
   check_in: string;
   check_out: string | null;
   work_mode: string;
-  hours_worked: number | null;
+  hours: number | null;
+}
+
+export interface DaySummary {
+  work_date: string;
+  first_check_in: string | null;
+  last_check_out: string | null;
+  worked_hours: number;
+  break_minutes: number;
+  session_count: number;
+  work_mode?: string;
+  working_now?: boolean;
+  missed_checkout?: boolean;
+  sessions: AttendanceSession[];
+}
+
+export interface TodayResponse extends DaySummary {
+  date: string;
+  status: "not_started" | "working" | "checked_out";
 }
 
 export interface MyAttendanceResponse {
@@ -16,7 +32,7 @@ export interface MyAttendanceResponse {
     total_hours: number;
     missed_checkouts: number;
   };
-  records: AttendanceRecord[];
+  days: DaySummary[];
 }
 
 export interface DailyRow {
@@ -24,10 +40,13 @@ export interface DailyRow {
   employee_code: string;
   name: string;
   status: "Present" | "Absent" | "On Leave";
-  check_in: string | null;
-  check_out: string | null;
+  first_check_in: string | null;
+  last_check_out: string | null;
+  worked_hours: number | null;
+  break_minutes: number | null;
+  session_count: number;
   work_mode: string | null;
-  hours_worked: number | null;
+  working_now: boolean;
 }
 
 export interface DailyResponse {
@@ -43,6 +62,7 @@ export interface SummaryRow {
   days_present: number;
   wfh_days: number;
   total_hours: number;
+  missed_checkouts: number;
 }
 
 export interface SummaryResponse {

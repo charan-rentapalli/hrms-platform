@@ -6,6 +6,8 @@ import LeaveReview from "./pages/teamlead/LeaveReview";
 import LeaveApprovals from "./pages/admin/LeaveApprovals";
 import Attendance from "./pages/employee/Attendance";
 import AttendanceOverview from "./pages/admin/AttendanceOverview";
+import Payroll from "./pages/admin/Payroll";
+import MyPayslips from "./pages/employee/MyPayslips";
 import { getLeaveReviewQueue } from "./services/LeaveApi";
 
 type AuthUser = {
@@ -564,6 +566,13 @@ if (currentUser.role.toLowerCase() !== "admin") {
   ◷ <span>Attendance</span>
 </div>
 
+<div
+  className={`nav-item ${activePage === "payslips" ? "selected" : ""}`}
+  onClick={() => setActivePage("payslips")}
+>
+  ₹ <span>My Payslips</span>
+</div>
+
 {canReviewLeaves && (
   <div
     className={`nav-item ${activePage === "team-lead-reviews" ? "selected" : ""}`}
@@ -588,6 +597,8 @@ if (currentUser.role.toLowerCase() !== "admin") {
       <main className="main-content">
   {activePage === "attendance" ? (
     <Attendance token={token!} />
+  ) : activePage === "payslips" ? (
+    <MyPayslips token={token!} />
   ) : activePage === "apply-leave" ? (
     <LeaveApply token={token!} />
   ) : activePage === "my-leaves" ? (
@@ -723,6 +734,12 @@ if (currentUser.role.toLowerCase() !== "admin") {
 >
   ▧ <span>Leave Approvals</span>
 </div>
+        <div
+          className={`nav-item ${activePage === "payroll" ? "selected" : ""}`}
+          onClick={() => setActivePage("payroll")}
+        >
+          ₹ <span>Payroll</span>
+        </div>
           </>
 )}
 
@@ -753,6 +770,8 @@ if (currentUser.role.toLowerCase() !== "admin") {
       <main className="main-content">
         {activePage === "attendance" ? (
   <AttendanceOverview token={token!} />
+) : activePage === "payroll" ? (
+  <Payroll token={token!} />
 ) : activePage === "leave-approvals" ? (
   <LeaveApprovals token={token!} />
 ) : activePage === "departments" ? (

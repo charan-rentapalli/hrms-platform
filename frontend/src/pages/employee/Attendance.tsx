@@ -5,10 +5,8 @@ import {
   getMyAttendance,
   getTodayAttendance,
 } from "../../services/AttendanceApi";
-import type {
-  AttendanceRecord,
-  MyAttendanceResponse,
-} from "../../types/Attendance";
+import type { MyAttendanceResponse, TodayResponse } from "../../types/Attendance";
+import { formatHours, formatMinutes, formatTime } from "../../utils/format";
 
 interface Props {
   token: string;
@@ -19,31 +17,28 @@ function currentMonth() {
   return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
 }
 
-function formatTime(value: string | null) {
-  if (!value) return "—";
-  return new Date(value).toLocaleTimeString([], {
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
+const STATUS_LABEL = {
+  not_started: { text: "Not started", className: "pill pill-grey" },
+  working: { text: "Working", className: "pill pill-green" },
+  checked_out: { text: "On break / checked out", className: "pill pill-orange" },
+};
 
 export default function Attendance({ token }: Props) {
-  const [today, setToday] = useState<AttendanceRecord | null>(null);
+  const [today, setToday] = useState<TodayResponse | null>(null);
   const [history, setHistory] = useState<MyAttendanceResponse | null>(null);
   const [month, setMonth] = useState(currentMonth());
   const [workMode, setWorkMode] = useState("Office");
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
-
   const [reloadKey, setReloadKey] = useState(0);
 
   useEffect(() => {
     let active = true;
 
     Promise.all([getTodayAttendance(token), getMyAttendance(token, month)])
-      .then(([todayRecord, monthData]) => {
+      .then(([todayData, monthData]) => {
         if (!active) return;
-        setToday(todayRecord);
+        setToday(todayData);
         setHistory(monthData);
         setMessage("");
       })
@@ -71,8 +66,8 @@ export default function Attendance({ token }: Props) {
     }
   }
 
-  const checkedIn = today !== null;
-  const checkedOut = today?.check_out != null;
+  const status = today?.status ?? "not_started";
+  const label = STATUS_LABEL[status];
 
   return (
     <section className="content-section">
@@ -80,56 +75,79 @@ export default function Attendance({ token }: Props) {
         <div>
           <span className="breadcrumb">Workspace / Attendance</span>
           <h1>Attendance</h1>
-          <p>Check in and out, and review your attendance history.</p>
+          <p>Check in and out as often as you need. Breaks are the gaps between sessions.</p>
         </div>
       </div>
 
       {message && <p className="error-message">{message}</p>}
 
       <div className="employee-panel">
-        <h2>Today</h2>
-        {!checkedIn && (
-          <p>
-            <label>
-              Working from{" "}
+        <div className="panel-heading">
+          <h2>Today</h2>
+          <span className={label.className}>{label.text}</span>
+        </div>
+
+        <div className="tab-row">
+          {status === "working" ? (
+            <button
+              className="primary-button"
+              disabled={busy}
+              onClick={() => handleAction(() => checkOut(token))}
+            >
+              Check Out (break or end of day)
+            </button>
+          ) : (
+            <>
               <select value={workMode} onChange={(e) => setWorkMode(e.target.value)}>
                 <option value="Office">Office</option>
                 <option value="WFH">Home (WFH)</option>
               </select>
-            </label>{" "}
-            <button
-              className="primary-button"
-              disabled={busy}
-              onClick={() => handleAction(() => checkIn(token, workMode))}
-            >
-              Check In
-            </button>
-          </p>
-        )}
-        {checkedIn && (
-          <>
-            <p>
-              Checked in at <strong>{formatTime(today.check_in)}</strong> ({today.work_mode})
-            </p>
-            {checkedOut ? (
-              <p>
-                Checked out at <strong>{formatTime(today.check_out)}</strong>
-                {today.hours_worked !== null && <> — {today.hours_worked} hours worked</>}
-              </p>
-            ) : (
               <button
                 className="primary-button"
                 disabled={busy}
-                onClick={() => handleAction(() => checkOut(token))}
+                onClick={() => handleAction(() => checkIn(token, workMode))}
               >
-                Check Out
+                {status === "not_started" ? "Check In" : "Resume Work (Check In)"}
               </button>
-            )}
+            </>
+          )}
+        </div>
+
+        {today && today.session_count > 0 && (
+          <>
+            <p className="muted">
+              First in <strong>{formatTime(today.first_check_in)}</strong> · Worked{" "}
+              <strong>{formatHours(today.worked_hours)}</strong> · Breaks{" "}
+              <strong>{formatMinutes(today.break_minutes)}</strong> · Sessions{" "}
+              <strong>{today.session_count}</strong>
+            </p>
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>CHECK IN</th>
+                    <th>CHECK OUT</th>
+                    <th>DURATION</th>
+                    <th>MODE</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {today.sessions.map((session) => (
+                    <tr key={session.id}>
+                      <td>{formatTime(session.check_in)}</td>
+                      <td>{session.check_out ? formatTime(session.check_out) : "In progress"}</td>
+                      <td>{formatHours(session.hours)}</td>
+                      <td>{session.work_mode}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </>
         )}
       </div>
 
-      <div className="employee-panel">
+      <div className="employee-panel" style={{ marginTop: 20 }}>
         <div className="panel-heading">
           <h2>Monthly history</h2>
           <input
@@ -141,39 +159,51 @@ export default function Attendance({ token }: Props) {
 
         {history && (
           <>
-            <p>
+            <p className="muted">
               Days present: <strong>{history.summary.days_present}</strong> · WFH days:{" "}
-              <strong>{history.summary.wfh_days}</strong> · Total hours:{" "}
-              <strong>{history.summary.total_hours}</strong>
+              <strong>{history.summary.wfh_days}</strong> · Total worked:{" "}
+              <strong>{formatHours(history.summary.total_hours)}</strong>
               {history.summary.missed_checkouts > 0 && (
-                <> · Missed check-outs: <strong>{history.summary.missed_checkouts}</strong></>
+                <>
+                  {" "}· Missed check-outs: <strong>{history.summary.missed_checkouts}</strong>
+                </>
               )}
             </p>
 
-            <div className="employee-table">
+            <div className="table-wrap">
               <table>
                 <thead>
                   <tr>
-                    <th>Date</th>
-                    <th>Check in</th>
-                    <th>Check out</th>
-                    <th>Mode</th>
-                    <th>Hours</th>
+                    <th>DATE</th>
+                    <th>FIRST IN</th>
+                    <th>LAST OUT</th>
+                    <th>SESSIONS</th>
+                    <th>BREAKS</th>
+                    <th>WORKED</th>
+                    <th>MODE</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {history.records.map((record) => (
-                    <tr key={record.id}>
-                      <td>{record.work_date}</td>
-                      <td>{formatTime(record.check_in)}</td>
-                      <td>{formatTime(record.check_out)}</td>
-                      <td>{record.work_mode}</td>
-                      <td>{record.hours_worked ?? "—"}</td>
+                  {history.days.map((day) => (
+                    <tr key={day.work_date}>
+                      <td>{day.work_date}</td>
+                      <td>{formatTime(day.first_check_in)}</td>
+                      <td>
+                        {day.missed_checkout ? (
+                          <span className="pill pill-red">Missed check-out</span>
+                        ) : (
+                          formatTime(day.last_check_out)
+                        )}
+                      </td>
+                      <td>{day.session_count}</td>
+                      <td>{formatMinutes(day.break_minutes)}</td>
+                      <td>{formatHours(day.worked_hours)}</td>
+                      <td>{day.work_mode}</td>
                     </tr>
                   ))}
-                  {history.records.length === 0 && (
+                  {history.days.length === 0 && (
                     <tr>
-                      <td colSpan={5}>No attendance recorded for this month.</td>
+                      <td colSpan={7}>No attendance recorded for this month.</td>
                     </tr>
                   )}
                 </tbody>

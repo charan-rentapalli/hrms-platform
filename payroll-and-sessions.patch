@@ -1,0 +1,3055 @@
+diff --git a/backend/app/attendance.py b/backend/app/attendance.py
+index db4e4be..12466cd 100644
+--- a/backend/app/attendance.py
++++ b/backend/app/attendance.py
+@@ -1,7 +1,7 @@
+ import os
+ import re
+ from calendar import monthrange
+-from datetime import date, datetime
++from datetime import date, datetime, timedelta
+ from zoneinfo import ZoneInfo
+ 
+ from fastapi import APIRouter, Depends, HTTPException, Query
+@@ -54,35 +54,90 @@ def parse_month(month: str | None) -> tuple[date, date]:
+     return date(year, mon, 1), date(year, mon, monthrange(year, mon)[1])
+ 
+ 
+-def hours_between(record: models.Attendance) -> float | None:
+-    if record.check_out is None:
+-        return None
+-    seconds = (record.check_out - record.check_in).total_seconds()
+-    return round(max(seconds, 0) / 3600, 2)
++# ---------------- Session maths (shared with payroll) ----------------
+ 
++def serialize_session(s: models.AttendanceSession) -> dict:
++    hours = None
++    if s.check_out is not None:
++        hours = round(max((s.check_out - s.check_in).total_seconds(), 0) / 3600, 2)
++    return {
++        "id": s.id,
++        "check_in": s.check_in,
++        "check_out": s.check_out,
++        "work_mode": s.work_mode,
++        "hours": hours,
++    }
++
++
++def summarize_day(
++    day_sessions: list[models.AttendanceSession], now: datetime
++) -> dict:
++    """Combine all sessions of one day into worked time, break time and status."""
++    sessions = sorted(day_sessions, key=lambda s: s.check_in)
++    work_date = sessions[0].work_date
++    is_today = work_date == now.date()
++
++    worked_seconds = 0.0
++    break_seconds = 0.0
++    open_session = None
++
++    for index, s in enumerate(sessions):
++        if s.check_out is None:
++            open_session = s
++            if is_today:
++                worked_seconds += max((now - s.check_in).total_seconds(), 0)
++        else:
++            worked_seconds += max((s.check_out - s.check_in).total_seconds(), 0)
++
++        if index > 0:
++            previous = sessions[index - 1]
++            if previous.check_out is not None:
++                break_seconds += max((s.check_in - previous.check_out).total_seconds(), 0)
++
++    closed_outs = [s.check_out for s in sessions if s.check_out is not None]
++    modes = sorted({s.work_mode for s in sessions})
+ 
+-def serialize(record: models.Attendance | None):
+-    if record is None:
+-        return None
+     return {
+-        "id": record.id,
+-        "employee_id": record.employee_id,
+-        "work_date": record.work_date,
+-        "check_in": record.check_in,
+-        "check_out": record.check_out,
+-        "work_mode": record.work_mode,
+-        "hours_worked": hours_between(record),
++        "work_date": work_date,
++        "first_check_in": sessions[0].check_in,
++        "last_check_out": max(closed_outs) if (closed_outs and open_session is None) else None,
++        "worked_hours": round(worked_seconds / 3600, 2),
++        "break_minutes": int(round(break_seconds / 60)),
++        "session_count": len(sessions),
++        "work_mode": modes[0] if len(modes) == 1 else "Mixed",
++        "working_now": open_session is not None and is_today,
++        "missed_checkout": open_session is not None and not is_today,
++        "sessions": [serialize_session(s) for s in sessions],
+     }
+ 
+ 
+-def todays_record(db: Session, employee_id: int) -> models.Attendance | None:
++def load_day_summaries(
++    db: Session, employee_id: int | None, start: date, end: date, now: datetime
++) -> dict[tuple[int, date], dict]:
++    """Day summaries keyed by (employee_id, date). employee_id=None loads everyone."""
++    query = db.query(models.AttendanceSession).filter(
++        models.AttendanceSession.work_date >= start,
++        models.AttendanceSession.work_date <= end,
++    )
++    if employee_id is not None:
++        query = query.filter(models.AttendanceSession.employee_id == employee_id)
++
++    grouped: dict[tuple[int, date], list[models.AttendanceSession]] = {}
++    for s in query.all():
++        grouped.setdefault((s.employee_id, s.work_date), []).append(s)
++
++    return {key: summarize_day(items, now) for key, items in grouped.items()}
++
++
++def todays_sessions(db: Session, employee_id: int, today: date):
+     return (
+-        db.query(models.Attendance)
++        db.query(models.AttendanceSession)
+         .filter(
+-            models.Attendance.employee_id == employee_id,
+-            models.Attendance.work_date == now_local().date(),
++            models.AttendanceSession.employee_id == employee_id,
++            models.AttendanceSession.work_date == today,
+         )
+-        .first()
++        .order_by(models.AttendanceSession.check_in)
++        .all()
+     )
+ 
+ 
+@@ -94,24 +149,29 @@ def check_in(
+     db: Session = Depends(get_db),
+     current_user: models.User = Depends(get_current_user),
+ ):
++    """Start work, or resume after a break."""
+     employee = get_my_employee(db, current_user)
+ 
+     if body.work_mode not in WORK_MODES:
+         raise HTTPException(status_code=422, detail="Work mode must be Office or WFH")
+-    if todays_record(db, employee.id):
+-        raise HTTPException(status_code=409, detail="You have already checked in today")
+ 
+     now = now_local()
+-    record = models.Attendance(
+-        employee_id=employee.id,
+-        work_date=now.date(),
+-        check_in=now,
+-        work_mode=body.work_mode,
++    sessions = todays_sessions(db, employee.id, now.date())
++    if any(s.check_out is None for s in sessions):
++        raise HTTPException(
++            status_code=409, detail="You are already checked in. Check out first."
++        )
++
++    db.add(
++        models.AttendanceSession(
++            employee_id=employee.id,
++            work_date=now.date(),
++            check_in=now,
++            work_mode=body.work_mode,
++        )
+     )
+-    db.add(record)
+     db.commit()
+-    db.refresh(record)
+-    return serialize(record)
++    return get_today(db=db, current_user=current_user)
+ 
+ 
+ @router.post("/check-out")
+@@ -119,18 +179,20 @@ def check_out(
+     db: Session = Depends(get_db),
+     current_user: models.User = Depends(get_current_user),
+ ):
++    """End work, or start a break."""
+     employee = get_my_employee(db, current_user)
+-    record = todays_record(db, employee.id)
++    now = now_local()
+ 
+-    if not record:
+-        raise HTTPException(status_code=409, detail="You have not checked in today")
+-    if record.check_out is not None:
+-        raise HTTPException(status_code=409, detail="You have already checked out today")
++    open_session = next(
++        (s for s in todays_sessions(db, employee.id, now.date()) if s.check_out is None),
++        None,
++    )
++    if not open_session:
++        raise HTTPException(status_code=409, detail="You are not checked in right now")
+ 
+-    record.check_out = now_local()
++    open_session.check_out = now
+     db.commit()
+-    db.refresh(record)
+-    return serialize(record)
++    return get_today(db=db, current_user=current_user)
+ 
+ 
+ @router.get("/today")
+@@ -139,7 +201,24 @@ def get_today(
+     current_user: models.User = Depends(get_current_user),
+ ):
+     employee = get_my_employee(db, current_user)
+-    return serialize(todays_record(db, employee.id))
++    now = now_local()
++    sessions = todays_sessions(db, employee.id, now.date())
++
++    if not sessions:
++        return {
++            "date": now.date(),
++            "status": "not_started",
++            "worked_hours": 0,
++            "break_minutes": 0,
++            "session_count": 0,
++            "first_check_in": None,
++            "sessions": [],
++        }
++
++    summary = summarize_day(sessions, now)
++    summary["date"] = now.date()
++    summary["status"] = "working" if summary["working_now"] else "checked_out"
++    return summary
+ 
+ 
+ @router.get("/me")
+@@ -151,30 +230,18 @@ def get_my_attendance(
+     employee = get_my_employee(db, current_user)
+     start, end = parse_month(month)
+ 
+-    records = (
+-        db.query(models.Attendance)
+-        .filter(
+-            models.Attendance.employee_id == employee.id,
+-            models.Attendance.work_date >= start,
+-            models.Attendance.work_date <= end,
+-        )
+-        .order_by(models.Attendance.work_date.desc())
+-        .all()
+-    )
++    summaries = load_day_summaries(db, employee.id, start, end, now_local())
++    days = sorted(summaries.values(), key=lambda d: d["work_date"], reverse=True)
+ 
+-    today = now_local().date()
+     return {
+         "month": f"{start.year:04d}-{start.month:02d}",
+         "summary": {
+-            "days_present": len(records),
+-            "wfh_days": sum(1 for r in records if r.work_mode == "WFH"),
+-            "total_hours": round(sum(hours_between(r) or 0 for r in records), 2),
+-            # Days with a check-in but no check-out (today is excluded, still in progress)
+-            "missed_checkouts": sum(
+-                1 for r in records if r.check_out is None and r.work_date < today
+-            ),
++            "days_present": len(days),
++            "wfh_days": sum(1 for d in days if d["work_mode"] == "WFH"),
++            "total_hours": round(sum(d["worked_hours"] for d in days), 2),
++            "missed_checkouts": sum(1 for d in days if d["missed_checkout"]),
+         },
+-        "records": [serialize(r) for r in records],
++        "days": days,
+     }
+ 
+ 
+@@ -186,7 +253,8 @@ def get_daily_attendance(
+     db: Session = Depends(get_db),
+     current_user: models.User = Depends(require_admin),
+ ):
+-    day = day or now_local().date()
++    now = now_local()
++    day = day or now.date()
+ 
+     employees = (
+         db.query(models.Employee)
+@@ -194,10 +262,7 @@ def get_daily_attendance(
+         .order_by(models.Employee.employee_id)
+         .all()
+     )
+-    records = {
+-        r.employee_id: r
+-        for r in db.query(models.Attendance).filter(models.Attendance.work_date == day)
+-    }
++    summaries = load_day_summaries(db, None, day, day, now)
+     on_leave = {
+         a.employee_id
+         for a in db.query(models.LeaveApplication).filter(
+@@ -209,8 +274,8 @@ def get_daily_attendance(
+ 
+     rows = []
+     for emp in employees:
+-        record = records.get(emp.id)
+-        if record:
++        summary = summaries.get((emp.id, day))
++        if summary:
+             status = "Present"
+         elif emp.id in on_leave:
+             status = "On Leave"
+@@ -222,10 +287,13 @@ def get_daily_attendance(
+                 "employee_code": emp.employee_id,
+                 "name": f"{emp.first_name} {emp.last_name}",
+                 "status": status,
+-                "check_in": record.check_in if record else None,
+-                "check_out": record.check_out if record else None,
+-                "work_mode": record.work_mode if record else None,
+-                "hours_worked": hours_between(record) if record else None,
++                "first_check_in": summary["first_check_in"] if summary else None,
++                "last_check_out": summary["last_check_out"] if summary else None,
++                "worked_hours": summary["worked_hours"] if summary else None,
++                "break_minutes": summary["break_minutes"] if summary else None,
++                "session_count": summary["session_count"] if summary else 0,
++                "work_mode": summary["work_mode"] if summary else None,
++                "working_now": summary["working_now"] if summary else False,
+             }
+         )
+ 
+@@ -254,18 +322,11 @@ def get_monthly_summary(
+         .order_by(models.Employee.employee_id)
+         .all()
+     )
+-    records = (
+-        db.query(models.Attendance)
+-        .filter(
+-            models.Attendance.work_date >= start,
+-            models.Attendance.work_date <= end,
+-        )
+-        .all()
+-    )
++    summaries = load_day_summaries(db, None, start, end, now_local())
+ 
+-    by_employee: dict[int, list[models.Attendance]] = {}
+-    for r in records:
+-        by_employee.setdefault(r.employee_id, []).append(r)
++    by_employee: dict[int, list[dict]] = {}
++    for (employee_id, _), summary in summaries.items():
++        by_employee.setdefault(employee_id, []).append(summary)
+ 
+     rows = []
+     for emp in employees:
+@@ -276,8 +337,9 @@ def get_monthly_summary(
+                 "employee_code": emp.employee_id,
+                 "name": f"{emp.first_name} {emp.last_name}",
+                 "days_present": len(mine),
+-                "wfh_days": sum(1 for r in mine if r.work_mode == "WFH"),
+-                "total_hours": round(sum(hours_between(r) or 0 for r in mine), 2),
++                "wfh_days": sum(1 for d in mine if d["work_mode"] == "WFH"),
++                "total_hours": round(sum(d["worked_hours"] for d in mine), 2),
++                "missed_checkouts": sum(1 for d in mine if d["missed_checkout"]),
+             }
+         )
+ 
+diff --git a/backend/app/main.py b/backend/app/main.py
+index 377e3d3..2ebb4fd 100644
+--- a/backend/app/main.py
++++ b/backend/app/main.py
+@@ -11,6 +11,7 @@ from sqlalchemy import text
+ from app.database import engine, Base, get_db
+ from app import models, schemas
+ from app.attendance import router as attendance_router
++from app.payroll import router as payroll_router
+ from app.auth import (
+     create_access_token,
+     get_current_user,
+@@ -23,6 +24,7 @@ Base.metadata.create_all(bind=engine)
+ 
+ app = FastAPI(title="HRMS API")
+ app.include_router(attendance_router)
++app.include_router(payroll_router)
+ def require_admin(
+     current_user: models.User = Depends(get_current_user),
+ ):
+diff --git a/backend/app/models.py b/backend/app/models.py
+index a121360..7e16d04 100644
+--- a/backend/app/models.py
++++ b/backend/app/models.py
+@@ -1,4 +1,4 @@
+-from sqlalchemy import Column, Integer, String, Date, DateTime, Boolean, ForeignKey, UniqueConstraint
++from sqlalchemy import Column, Integer, String, Date, DateTime, Boolean, Float, ForeignKey, UniqueConstraint
+ from datetime import datetime
+ from app.database import Base
+ 
+@@ -83,11 +83,9 @@ class LeaveApplication(Base):
+     applied_at = Column(DateTime, default=datetime.utcnow)
+ 
+ 
+-class Attendance(Base):
+-    __tablename__ = "attendance"
+-    __table_args__ = (
+-        UniqueConstraint("employee_id", "work_date", name="uq_attendance_employee_date"),
+-    )
++class AttendanceSession(Base):
++    """One check-in/check-out pair. An employee can have many per day (breaks)."""
++    __tablename__ = "attendance_sessions"
+ 
+     id = Column(Integer, primary_key=True, index=True)
+     employee_id = Column(Integer, ForeignKey("employees.id"), nullable=False, index=True)
+@@ -95,3 +93,78 @@ class Attendance(Base):
+     check_in = Column(DateTime, nullable=False)
+     check_out = Column(DateTime, nullable=True)
+     work_mode = Column(String(20), nullable=False, default="Office")
++
++
++class Holiday(Base):
++    __tablename__ = "holidays"
++
++    id = Column(Integer, primary_key=True, index=True)
++    holiday_date = Column(Date, unique=True, nullable=False, index=True)
++    name = Column(String(150), nullable=False)
++
++
++class SalaryStructure(Base):
++    """Monthly salary components for one employee."""
++    __tablename__ = "salary_structures"
++
++    id = Column(Integer, primary_key=True, index=True)
++    employee_id = Column(Integer, ForeignKey("employees.id"), unique=True, nullable=False)
++    basic = Column(Float, nullable=False, default=0)
++    hra = Column(Float, nullable=False, default=0)
++    special_allowance = Column(Float, nullable=False, default=0)
++    other_allowance = Column(Float, nullable=False, default=0)
++    pf_enabled = Column(Boolean, nullable=False, default=True)
++    pf_on_actual_wages = Column(Boolean, nullable=False, default=False)
++    tds_monthly_override = Column(Float, nullable=True)
++    updated_at = Column(DateTime, default=datetime.utcnow)
++
++
++class Payslip(Base):
++    __tablename__ = "payslips"
++    __table_args__ = (
++        UniqueConstraint("employee_id", "month", name="uq_payslip_employee_month"),
++    )
++
++    id = Column(Integer, primary_key=True, index=True)
++    employee_id = Column(Integer, ForeignKey("employees.id"), nullable=False, index=True)
++    month = Column(String(7), nullable=False, index=True)  # YYYY-MM
++    status = Column(String(20), nullable=False, default="Draft")  # Draft / Finalized
++
++    # Attendance summary
++    month_days = Column(Integer, nullable=False, default=0)
++    working_days = Column(Integer, nullable=False, default=0)
++    pre_joining_days = Column(Integer, nullable=False, default=0)
++    days_present = Column(Float, nullable=False, default=0)
++    paid_leave_days = Column(Float, nullable=False, default=0)
++    lop_days = Column(Float, nullable=False, default=0)
++    paid_days = Column(Float, nullable=False, default=0)
++    missed_checkouts = Column(Integer, nullable=False, default=0)
++
++    # Earnings
++    basic = Column(Float, nullable=False, default=0)
++    hra = Column(Float, nullable=False, default=0)
++    special_allowance = Column(Float, nullable=False, default=0)
++    other_allowance = Column(Float, nullable=False, default=0)
++    other_earnings = Column(Float, nullable=False, default=0)
++    gross_earnings = Column(Float, nullable=False, default=0)
++
++    # Deductions
++    pf_wages = Column(Float, nullable=False, default=0)
++    pf_employee = Column(Float, nullable=False, default=0)
++    esi_employee = Column(Float, nullable=False, default=0)
++    professional_tax = Column(Float, nullable=False, default=0)
++    tds = Column(Float, nullable=False, default=0)
++    other_deductions = Column(Float, nullable=False, default=0)
++    total_deductions = Column(Float, nullable=False, default=0)
++    net_pay = Column(Float, nullable=False, default=0)
++
++    # Employer contributions (cost to company, not deducted from the employee)
++    pf_employer = Column(Float, nullable=False, default=0)
++    esi_employer = Column(Float, nullable=False, default=0)
++
++    # HR adjustments, kept so a re-run does not lose them
++    lop_override = Column(Float, nullable=True)
++    remarks = Column(String(500), nullable=True)
++
++    generated_at = Column(DateTime, default=datetime.utcnow)
++    finalized_at = Column(DateTime, nullable=True)
+diff --git a/backend/app/payroll.py b/backend/app/payroll.py
+new file mode 100644
+index 0000000..0ec29c4
+--- /dev/null
++++ b/backend/app/payroll.py
+@@ -0,0 +1,569 @@
++from datetime import date, datetime, timedelta
++
++from fastapi import APIRouter, Depends, HTTPException, Query
++from pydantic import BaseModel, Field
++from sqlalchemy.orm import Session
++
++from app import models
++from app import payroll_rules as rules
++from app.attendance import (
++    get_my_employee,
++    load_day_summaries,
++    now_local,
++    parse_month,
++    require_admin,
++)
++from app.auth import get_current_user
++from app.database import get_db
++
++router = APIRouter(prefix="/payroll", tags=["Payroll"])
++
++
++# ---------------- Schemas ----------------
++
++class SalaryStructureInput(BaseModel):
++    basic: float = Field(gt=0)
++    hra: float = Field(default=0, ge=0)
++    special_allowance: float = Field(default=0, ge=0)
++    other_allowance: float = Field(default=0, ge=0)
++    pf_enabled: bool = True
++    pf_on_actual_wages: bool = False
++    tds_monthly_override: float | None = Field(default=None, ge=0)
++
++
++class HolidayInput(BaseModel):
++    holiday_date: date
++    name: str = Field(min_length=1, max_length=150)
++
++
++class RunRequest(BaseModel):
++    month: str
++
++
++class PayslipAdjustment(BaseModel):
++    lop_days_override: float | None = Field(default=None, ge=0)
++    other_earnings: float = Field(default=0, ge=0)
++    other_deductions: float = Field(default=0, ge=0)
++    remarks: str | None = Field(default=None, max_length=500)
++
++
++# ---------------- Helpers ----------------
++
++def full_name(emp: models.Employee) -> str:
++    return f"{emp.first_name} {emp.last_name}"
++
++
++def structure_gross(s: models.SalaryStructure) -> float:
++    return s.basic + s.hra + s.special_allowance + s.other_allowance
++
++
++def serialize_structure(s: models.SalaryStructure | None):
++    if s is None:
++        return None
++    return {
++        "basic": s.basic,
++        "hra": s.hra,
++        "special_allowance": s.special_allowance,
++        "other_allowance": s.other_allowance,
++        "gross": structure_gross(s),
++        "pf_enabled": s.pf_enabled,
++        "pf_on_actual_wages": s.pf_on_actual_wages,
++        "tds_monthly_override": s.tds_monthly_override,
++    }
++
++
++PAYSLIP_FIELDS = [
++    "id", "employee_id", "month", "status",
++    "month_days", "working_days", "pre_joining_days", "days_present",
++    "paid_leave_days", "lop_days", "paid_days", "missed_checkouts",
++    "basic", "hra", "special_allowance", "other_allowance", "other_earnings",
++    "gross_earnings", "pf_wages", "pf_employee", "esi_employee",
++    "professional_tax", "tds", "other_deductions", "total_deductions", "net_pay",
++    "pf_employer", "esi_employer", "lop_override", "remarks",
++    "generated_at", "finalized_at",
++]
++
++
++def serialize_payslip(p: models.Payslip, emp: models.Employee) -> dict:
++    data = {field: getattr(p, field) for field in PAYSLIP_FIELDS}
++    data["employee_code"] = emp.employee_id
++    data["employee_name"] = full_name(emp)
++    data["designation"] = emp.designation
++    return data
++
++
++def month_label(start: date) -> str:
++    return f"{start.year:04d}-{start.month:02d}"
++
++
++def get_holidays(db: Session, start: date, end: date) -> set[date]:
++    return {
++        h.holiday_date
++        for h in db.query(models.Holiday).filter(
++            models.Holiday.holiday_date >= start, models.Holiday.holiday_date <= end
++        )
++    }
++
++
++def leave_days_for(db: Session, employee_id: int, start: date, end: date) -> dict[date, bool]:
++    """Approved leave days in the month -> True if the leave type is paid."""
++    rows = (
++        db.query(models.LeaveApplication, models.LeaveType)
++        .join(models.LeaveType, models.LeaveType.id == models.LeaveApplication.leave_type_id)
++        .filter(
++            models.LeaveApplication.employee_id == employee_id,
++            models.LeaveApplication.status == "Approved",
++            models.LeaveApplication.start_date <= end,
++            models.LeaveApplication.end_date >= start,
++        )
++        .all()
++    )
++    days: dict[date, bool] = {}
++    for application, leave_type in rows:
++        d = max(application.start_date, start)
++        last = min(application.end_date, end)
++        while d <= last:
++            days[d] = days.get(d, False) or bool(leave_type.is_paid)
++            d += timedelta(days=1)
++    return days
++
++
++# ---------------- Core calculation ----------------
++
++def compute_payslip_values(
++    db: Session,
++    emp: models.Employee,
++    structure: models.SalaryStructure,
++    start: date,
++    end: date,
++    holidays: set[date],
++    lop_override: float | None,
++    other_earnings: float,
++    other_deductions: float,
++) -> dict:
++    month_days = (end - start).days + 1
++
++    # Days before the joining date are not payable
++    first_day = start
++    if emp.joining_date and emp.joining_date > start:
++        first_day = emp.joining_date
++    pre_joining_days = min((first_day - start).days, month_days)
++
++    leave_days = leave_days_for(db, emp.id, start, end)
++    summaries = load_day_summaries(db, emp.id, start, end, now_local())
++    day_data = {d: s for (_, d), s in summaries.items()}
++
++    working_days = 0
++    present = 0.0
++    paid_leave = 0.0
++    lop = 0.0
++
++    d = first_day
++    while d <= end:
++        if d.weekday() not in rules.WEEKLY_OFF_DAYS and d not in holidays:
++            working_days += 1
++            if d in leave_days:
++                if leave_days[d]:
++                    paid_leave += 1
++                else:
++                    lop += 1
++            else:
++                hours = day_data[d]["worked_hours"] if d in day_data else 0
++                credit = rules.day_credit(hours)
++                present += credit
++                lop += 1 - credit
++        d += timedelta(days=1)
++
++    payable_window = month_days - pre_joining_days
++    if lop_override is not None:
++        lop = min(lop_override, payable_window)
++    paid_days = max(payable_window - lop, 0)
++    factor = paid_days / month_days
++
++    # Earnings, pro-rated by paid days
++    basic = rules.rupees(structure.basic * factor)
++    hra = rules.rupees(structure.hra * factor)
++    special = rules.rupees(structure.special_allowance * factor)
++    other_allow = rules.rupees(structure.other_allowance * factor)
++    structure_earned = basic + hra + special + other_allow
++    extra = rules.rupees(other_earnings)
++    gross = structure_earned + extra
++
++    # Statutory deductions
++    pf_wage_amount = 0.0
++    pf_emp = pf_er = 0
++    if structure.pf_enabled and structure_earned > 0:
++        pf_wage_amount = rules.pf_wages(basic, structure_earned, structure.pf_on_actual_wages)
++        pf_emp = rules.rupees(pf_wage_amount * rules.PF_EMPLOYEE_RATE)
++        pf_er = rules.rupees(pf_wage_amount * rules.PF_EMPLOYER_RATE)
++
++    esi_emp, esi_er = rules.esi_amounts(structure_gross(structure), gross)
++    prof_tax = rules.professional_tax(gross) if gross > 0 else 0
++
++    if gross <= 0:
++        tds = 0
++    elif structure.tds_monthly_override is not None:
++        tds = rules.rupees(structure.tds_monthly_override)
++    else:
++        tds = rules.monthly_tds(structure_gross(structure) * 12)
++
++    other_ded = rules.rupees(other_deductions)
++    total_deductions = pf_emp + esi_emp + prof_tax + tds + other_ded
++
++    return {
++        "month_days": month_days,
++        "working_days": working_days,
++        "pre_joining_days": pre_joining_days,
++        "days_present": present,
++        "paid_leave_days": paid_leave,
++        "lop_days": lop,
++        "paid_days": paid_days,
++        "missed_checkouts": sum(1 for s in day_data.values() if s["missed_checkout"]),
++        "basic": basic,
++        "hra": hra,
++        "special_allowance": special,
++        "other_allowance": other_allow,
++        "other_earnings": extra,
++        "gross_earnings": gross,
++        "pf_wages": pf_wage_amount,
++        "pf_employee": pf_emp,
++        "esi_employee": esi_emp,
++        "professional_tax": prof_tax,
++        "tds": tds,
++        "other_deductions": other_ded,
++        "total_deductions": total_deductions,
++        "net_pay": gross - total_deductions,
++        "pf_employer": pf_er,
++        "esi_employer": esi_er,
++    }
++
++
++# ---------------- Salary structures ----------------
++
++@router.get("/structures")
++def list_structures(
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(require_admin),
++):
++    employees = (
++        db.query(models.Employee)
++        .filter(models.Employee.status == "Active")
++        .order_by(models.Employee.employee_id)
++        .all()
++    )
++    structures = {s.employee_id: s for s in db.query(models.SalaryStructure).all()}
++    return [
++        {
++            "employee_id": e.id,
++            "employee_code": e.employee_id,
++            "name": full_name(e),
++            "designation": e.designation,
++            "structure": serialize_structure(structures.get(e.id)),
++        }
++        for e in employees
++    ]
++
++
++@router.put("/structures/{employee_id}")
++def save_structure(
++    employee_id: int,
++    body: SalaryStructureInput,
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(require_admin),
++):
++    employee = db.query(models.Employee).filter(models.Employee.id == employee_id).first()
++    if not employee:
++        raise HTTPException(status_code=404, detail="Employee not found")
++
++    structure = (
++        db.query(models.SalaryStructure)
++        .filter(models.SalaryStructure.employee_id == employee_id)
++        .first()
++    )
++    if not structure:
++        structure = models.SalaryStructure(employee_id=employee_id)
++        db.add(structure)
++
++    for field, value in body.model_dump().items():
++        setattr(structure, field, value)
++    structure.updated_at = datetime.utcnow()
++    db.commit()
++    db.refresh(structure)
++
++    warnings = []
++    gross = structure_gross(structure)
++    if structure.basic < 0.5 * gross:
++        warnings.append(
++            "Basic is below 50% of gross. Under the Labour Codes the excess is "
++            "added back to wages, so PF is calculated on 50% of gross instead."
++        )
++
++    return {"structure": serialize_structure(structure), "warnings": warnings}
++
++
++# ---------------- Holidays ----------------
++
++@router.get("/holidays")
++def list_holidays(
++    year: int | None = Query(default=None),
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(get_current_user),
++):
++    year = year or now_local().year
++    return (
++        db.query(models.Holiday)
++        .filter(
++            models.Holiday.holiday_date >= date(year, 1, 1),
++            models.Holiday.holiday_date <= date(year, 12, 31),
++        )
++        .order_by(models.Holiday.holiday_date)
++        .all()
++    )
++
++
++@router.post("/holidays")
++def add_holiday(
++    body: HolidayInput,
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(require_admin),
++):
++    if db.query(models.Holiday).filter(models.Holiday.holiday_date == body.holiday_date).first():
++        raise HTTPException(status_code=409, detail="A holiday already exists on that date")
++    holiday = models.Holiday(holiday_date=body.holiday_date, name=body.name.strip())
++    db.add(holiday)
++    db.commit()
++    db.refresh(holiday)
++    return holiday
++
++
++@router.delete("/holidays/{holiday_id}")
++def delete_holiday(
++    holiday_id: int,
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(require_admin),
++):
++    holiday = db.query(models.Holiday).filter(models.Holiday.id == holiday_id).first()
++    if not holiday:
++        raise HTTPException(status_code=404, detail="Holiday not found")
++    db.delete(holiday)
++    db.commit()
++    return {"message": "Holiday deleted"}
++
++
++# ---------------- Payroll run ----------------
++
++def month_totals(rows: list[models.Payslip]) -> dict:
++    return {
++        "gross": sum(p.gross_earnings for p in rows),
++        "deductions": sum(p.total_deductions for p in rows),
++        "net": sum(p.net_pay for p in rows),
++        "employer_cost": sum(p.pf_employer + p.esi_employer for p in rows),
++    }
++
++
++@router.post("/run")
++def run_payroll(
++    body: RunRequest,
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(require_admin),
++):
++    start, end = parse_month(body.month)
++    if end >= now_local().date():
++        raise HTTPException(
++            status_code=422,
++            detail="Payroll can only be run for a month that has fully ended",
++        )
++
++    label = month_label(start)
++    holidays = get_holidays(db, start, end)
++    employees = (
++        db.query(models.Employee)
++        .filter(models.Employee.status == "Active")
++        .order_by(models.Employee.employee_id)
++        .all()
++    )
++    structures = {s.employee_id: s for s in db.query(models.SalaryStructure).all()}
++    existing = {
++        p.employee_id: p
++        for p in db.query(models.Payslip).filter(models.Payslip.month == label)
++    }
++
++    missing_structure, skipped_finalized, review_flags = [], [], []
++    generated = 0
++
++    for emp in employees:
++        structure = structures.get(emp.id)
++        if not structure:
++            missing_structure.append(full_name(emp))
++            continue
++
++        payslip = existing.get(emp.id)
++        if payslip and payslip.status == "Finalized":
++            skipped_finalized.append(full_name(emp))
++            continue
++
++        values = compute_payslip_values(
++            db, emp, structure, start, end, holidays,
++            lop_override=payslip.lop_override if payslip else None,
++            other_earnings=payslip.other_earnings if payslip else 0,
++            other_deductions=payslip.other_deductions if payslip else 0,
++        )
++        if not payslip:
++            payslip = models.Payslip(employee_id=emp.id, month=label)
++            db.add(payslip)
++        for field, value in values.items():
++            setattr(payslip, field, value)
++        payslip.status = "Draft"
++        payslip.generated_at = datetime.utcnow()
++        generated += 1
++
++        if values["missed_checkouts"] > 0:
++            review_flags.append(
++                {"employee": full_name(emp), "missed_checkouts": values["missed_checkouts"]}
++            )
++
++    db.commit()
++
++    rows = db.query(models.Payslip).filter(models.Payslip.month == label).all()
++    return {
++        "month": label,
++        "generated": generated,
++        "skipped_finalized": skipped_finalized,
++        "missing_structure": missing_structure,
++        "review_flags": review_flags,
++        "totals": month_totals(rows),
++    }
++
++
++@router.get("/payslips")
++def list_payslips(
++    month: str = Query(...),
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(require_admin),
++):
++    start, _ = parse_month(month)
++    label = month_label(start)
++    rows = (
++        db.query(models.Payslip, models.Employee)
++        .join(models.Employee, models.Employee.id == models.Payslip.employee_id)
++        .filter(models.Payslip.month == label)
++        .order_by(models.Employee.employee_id)
++        .all()
++    )
++    return {
++        "month": label,
++        "totals": month_totals([p for p, _ in rows]),
++        "all_finalized": bool(rows) and all(p.status == "Finalized" for p, _ in rows),
++        "payslips": [serialize_payslip(p, e) for p, e in rows],
++    }
++
++
++@router.get("/me")
++def my_payslips(
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(get_current_user),
++):
++    employee = get_my_employee(db, current_user)
++    rows = (
++        db.query(models.Payslip)
++        .filter(
++            models.Payslip.employee_id == employee.id,
++            models.Payslip.status == "Finalized",
++        )
++        .order_by(models.Payslip.month.desc())
++        .all()
++    )
++    return [serialize_payslip(p, employee) for p in rows]
++
++
++@router.get("/payslips/{payslip_id}")
++def get_payslip(
++    payslip_id: int,
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(get_current_user),
++):
++    payslip = db.query(models.Payslip).filter(models.Payslip.id == payslip_id).first()
++    if not payslip:
++        raise HTTPException(status_code=404, detail="Payslip not found")
++    emp = db.query(models.Employee).filter(models.Employee.id == payslip.employee_id).first()
++
++    is_admin = current_user.role.lower() == "admin"
++    is_owner = emp.user_id == current_user.id
++    if not is_admin and not (is_owner and payslip.status == "Finalized"):
++        raise HTTPException(status_code=404, detail="Payslip not found")
++
++    return serialize_payslip(payslip, emp)
++
++
++@router.patch("/payslips/{payslip_id}")
++def adjust_payslip(
++    payslip_id: int,
++    body: PayslipAdjustment,
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(require_admin),
++):
++    payslip = db.query(models.Payslip).filter(models.Payslip.id == payslip_id).first()
++    if not payslip:
++        raise HTTPException(status_code=404, detail="Payslip not found")
++    if payslip.status == "Finalized":
++        raise HTTPException(status_code=409, detail="Reopen the month to edit a finalized payslip")
++
++    emp = db.query(models.Employee).filter(models.Employee.id == payslip.employee_id).first()
++    structure = (
++        db.query(models.SalaryStructure)
++        .filter(models.SalaryStructure.employee_id == emp.id)
++        .first()
++    )
++    if not structure:
++        raise HTTPException(status_code=409, detail="Employee has no salary structure")
++
++    start, end = parse_month(payslip.month)
++    values = compute_payslip_values(
++        db, emp, structure, start, end, get_holidays(db, start, end),
++        lop_override=body.lop_days_override,
++        other_earnings=body.other_earnings,
++        other_deductions=body.other_deductions,
++    )
++    for field, value in values.items():
++        setattr(payslip, field, value)
++    payslip.lop_override = body.lop_days_override
++    payslip.remarks = body.remarks
++    db.commit()
++    db.refresh(payslip)
++    return serialize_payslip(payslip, emp)
++
++
++def set_month_status(db: Session, month: str, current: str, new: str) -> int:
++    start, _ = parse_month(month)
++    rows = (
++        db.query(models.Payslip)
++        .filter(models.Payslip.month == month_label(start), models.Payslip.status == current)
++        .all()
++    )
++    if not rows:
++        raise HTTPException(status_code=404, detail=f"No {current.lower()} payslips for that month")
++    for p in rows:
++        p.status = new
++        p.finalized_at = datetime.utcnow() if new == "Finalized" else None
++    db.commit()
++    return len(rows)
++
++
++@router.post("/finalize")
++def finalize_month(
++    body: RunRequest,
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(require_admin),
++):
++    count = set_month_status(db, body.month, "Draft", "Finalized")
++    return {"message": f"{count} payslip(s) finalized and visible to employees"}
++
++
++@router.post("/reopen")
++def reopen_month(
++    body: RunRequest,
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(require_admin),
++):
++    count = set_month_status(db, body.month, "Finalized", "Draft")
++    return {"message": f"{count} payslip(s) reopened as drafts"}
+diff --git a/backend/app/payroll_rules.py b/backend/app/payroll_rules.py
+new file mode 100644
+index 0000000..c7fa015
+--- /dev/null
++++ b/backend/app/payroll_rules.py
+@@ -0,0 +1,118 @@
++"""
++Indian statutory payroll rules, kept in one place so they are easy to update.
++
++Verified against public sources in December 2026. Rates and limits change,
++so check these values against official notifications before relying on them.
++"""
++import math
++import os
++
++# ---- Provident Fund (EPF) ----
++# EPF wage ceiling raised from 15,000 to 25,000 w.e.f. 17 Sep 2026 (S.O. 5109(E)).
++PF_WAGE_CEILING = 25_000
++PF_EMPLOYEE_RATE = 0.12
++PF_EMPLOYER_RATE = 0.12  # 3.67% EPF + 8.33% EPS (EDLI/admin charges not included)
++# Labour Codes: if allowances exceed 50% of total pay, the excess counts as wages.
++APPLY_50_PERCENT_WAGE_RULE = True
++
++# ---- ESI ----
++ESI_WAGE_CEILING = 21_000  # monthly gross; employees above it are not covered
++ESI_EMPLOYEE_RATE = 0.0075
++ESI_EMPLOYER_RATE = 0.0325
++
++# ---- Professional tax: Andhra Pradesh (monthly, on gross) ----
++# (upper limit inclusive, tax); None = no upper limit
++PROFESSIONAL_TAX_SLABS = [(15_000, 0), (20_000, 150), (None, 200)]
++
++# ---- Income tax (TDS estimate): new regime, FY 2026-27 ----
++STANDARD_DEDUCTION = 75_000
++NEW_REGIME_SLABS = [
++    (400_000, 0.00),
++    (800_000, 0.05),
++    (1_200_000, 0.10),
++    (1_600_000, 0.15),
++    (2_000_000, 0.20),
++    (2_400_000, 0.25),
++    (None, 0.30),
++]
++REBATE_INCOME_LIMIT = 1_200_000
++REBATE_MAX = 60_000
++CESS_RATE = 0.04
++
++# ---- Attendance -> paid days ----
++FULL_DAY_HOURS = 6.0  # worked hours (breaks excluded) needed for a full day
++HALF_DAY_HOURS = 3.0  # worked hours needed for a half day
++
++_DAY_INDEX = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
++WEEKLY_OFF_DAYS = {
++    _DAY_INDEX[d.strip().lower()[:3]]
++    for d in os.getenv("WEEKLY_OFF_DAYS", "sat,sun").split(",")
++    if d.strip().lower()[:3] in _DAY_INDEX
++}
++
++
++def rupees(value: float) -> int:
++    """Round half up to whole rupees."""
++    return int(math.floor(value + 0.5))
++
++
++def day_credit(worked_hours: float) -> float:
++    if worked_hours >= FULL_DAY_HOURS:
++        return 1.0
++    if worked_hours >= HALF_DAY_HOURS:
++        return 0.5
++    return 0.0
++
++
++def professional_tax(monthly_gross: float) -> int:
++    for limit, tax in PROFESSIONAL_TAX_SLABS:
++        if limit is None or monthly_gross <= limit:
++            return tax
++    return 0
++
++
++def pf_wages(basic_earned: float, structure_gross_earned: float, on_actual: bool) -> float:
++    wages = basic_earned
++    if APPLY_50_PERCENT_WAGE_RULE:
++        wages = max(wages, 0.5 * structure_gross_earned)
++    if not on_actual:
++        wages = min(wages, PF_WAGE_CEILING)
++    return wages
++
++
++def esi_amounts(structure_gross: float, gross_earned: float) -> tuple[int, int]:
++    """(employee, employer). ESIC rounds contributions up to the next rupee."""
++    if structure_gross > ESI_WAGE_CEILING or gross_earned <= 0:
++        return 0, 0
++    # round(.., 2) first so float noise (135.00000000000003) is not rounded up
++    return (
++        math.ceil(round(gross_earned * ESI_EMPLOYEE_RATE, 2)),
++        math.ceil(round(gross_earned * ESI_EMPLOYER_RATE, 2)),
++    )
++
++
++def annual_income_tax(annual_gross: float) -> int:
++    """New-regime tax (incl. cess) on a salaried person's annual gross."""
++    taxable = max(annual_gross - STANDARD_DEDUCTION, 0)
++
++    tax = 0.0
++    lower = 0.0
++    for upper, rate in NEW_REGIME_SLABS:
++        top = taxable if upper is None else min(taxable, upper)
++        if top > lower:
++            tax += (top - lower) * rate
++        if upper is None or taxable <= upper:
++            break
++        lower = upper
++
++    if taxable <= REBATE_INCOME_LIMIT:
++        tax = max(tax - REBATE_MAX, 0)
++    else:
++        # Marginal relief: tax cannot exceed the income above the rebate limit
++        tax = min(tax, taxable - REBATE_INCOME_LIMIT)
++
++    return rupees(tax * (1 + CESS_RATE))
++
++
++def monthly_tds(annual_gross: float) -> int:
++    return rupees(annual_income_tax(annual_gross) / 12)
+diff --git a/backend/tests/__init__.py b/backend/tests/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/backend/tests/test_payroll_rules.py b/backend/tests/test_payroll_rules.py
+new file mode 100644
+index 0000000..d764337
+--- /dev/null
++++ b/backend/tests/test_payroll_rules.py
+@@ -0,0 +1,93 @@
++import os
++from datetime import date, datetime
++
++os.environ.setdefault("AUTH_SECRET", "test-secret")
++os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
++
++from app import models, payroll_rules as r
++from app.attendance import summarize_day
++
++
++def test_professional_tax_andhra_pradesh():
++    assert r.professional_tax(15_000) == 0
++    assert r.professional_tax(15_001) == 150
++    assert r.professional_tax(20_000) == 150
++    assert r.professional_tax(20_001) == 200
++
++
++def test_income_tax_new_regime():
++    assert r.annual_income_tax(1_275_000) == 0          # 12.75L is tax free for salaried
++    assert r.annual_income_tax(1_500_000) == 97_500     # 14.25L taxable + 4% cess
++    assert r.annual_income_tax(1_285_000) == 10_400     # marginal relief just above 12L
++    assert r.annual_income_tax(2_400_000) == 292_500
++    assert r.monthly_tds(1_500_000) == 8_125
++
++
++def test_pf_wages_ceiling_and_50_percent_rule():
++    assert r.pf_wages(20_000, 40_000, on_actual=False) == 20_000
++    assert r.pf_wages(10_000, 40_000, on_actual=False) == 20_000   # 50% rule lifts wages
++    assert r.pf_wages(30_000, 60_000, on_actual=False) == 25_000   # capped at 25,000
++    assert r.pf_wages(30_000, 60_000, on_actual=True) == 30_000    # contribute on actual
++
++
++def test_esi():
++    assert r.esi_amounts(18_000, 18_000) == (135, 585)
++    assert r.esi_amounts(21_001, 21_001) == (0, 0)        # above the ceiling
++    assert r.esi_amounts(18_000, 17_400) == (131, 566)    # rounded up
++
++
++def test_day_credit():
++    assert r.day_credit(8) == 1
++    assert r.day_credit(6) == 1
++    assert r.day_credit(4) == 0.5
++    assert r.day_credit(2.9) == 0
++
++
++def test_rupee_rounding_is_half_up():
++    assert r.rupees(2.5) == 3
++    assert r.rupees(45_833.5) == 45_834
++
++
++def _session(day, start, end, mode="Office"):
++    return models.AttendanceSession(
++        employee_id=1,
++        work_date=day,
++        check_in=datetime.combine(day, start),
++        check_out=datetime.combine(day, end) if end else None,
++        work_mode=mode,
++    )
++
++
++def test_multiple_sessions_with_breaks():
++    from datetime import time
++    day = date(2026, 11, 3)
++    sessions = [
++        _session(day, time(9, 0), time(13, 0)),
++        _session(day, time(14, 0), time(17, 30)),
++    ]
++    summary = summarize_day(sessions, datetime(2026, 12, 15, 10, 0))
++    assert summary["worked_hours"] == 7.5
++    assert summary["break_minutes"] == 60
++    assert summary["session_count"] == 2
++    assert summary["first_check_in"] == datetime(2026, 11, 3, 9, 0)
++    assert summary["last_check_out"] == datetime(2026, 11, 3, 17, 30)
++    assert summary["missed_checkout"] is False
++
++
++def test_open_session_on_past_day_is_a_missed_checkout():
++    from datetime import time
++    day = date(2026, 11, 6)
++    sessions = [_session(day, time(9, 0), time(11, 0)), _session(day, time(12, 0), None)]
++    summary = summarize_day(sessions, datetime(2026, 12, 15, 10, 0))
++    assert summary["missed_checkout"] is True
++    assert summary["worked_hours"] == 2.0       # open session is not counted
++    assert summary["last_check_out"] is None
++
++
++def test_open_session_today_counts_as_working_now():
++    from datetime import time
++    day = date(2026, 12, 15)
++    sessions = [_session(day, time(9, 0), None)]
++    summary = summarize_day(sessions, datetime(2026, 12, 15, 11, 30))
++    assert summary["working_now"] is True
++    assert summary["worked_hours"] == 2.5
+diff --git a/frontend/src/App.css b/frontend/src/App.css
+index 8186d5c..1a63f43 100644
+--- a/frontend/src/App.css
++++ b/frontend/src/App.css
+@@ -276,3 +276,33 @@ td { padding: 15px 10px; font-size: 11px; color: #656b7e; border-bottom: 1px sol
+   .auth-panel { padding: 28px 22px; }
+   .sidebar-bottom .logout-button { width: 24px; height: 24px; }
+ }
++
++/* ---- Attendance & payroll additions ---- */
++.tab-row { display: flex; gap: 9px; align-items: center; flex-wrap: wrap; margin: 18px 0; }
++.tab-row input, .tab-row select, .panel-heading input { border: 1px solid #e5e5ed; border-radius: 7px; padding: 9px 11px; font-size: 12px; background: white; color: #30354a; }
++.pill { display: inline-block; padding: 5px 9px; border-radius: 20px; font-size: 10px; font-weight: 600; }
++.pill-green { background: #e8f8ef; color: #239c68; }
++.pill-red { background: #fff0f0; color: #bd4242; }
++.pill-orange { background: #fff1e3; color: #c9792a; }
++.pill-blue { background: #e8f2ff; color: #3f7fc4; }
++.pill-grey { background: #f0f0f4; color: #70758a; }
++.muted { color: #81869a; font-size: 12px; }
++.notice { background: #eef8f2; color: #23805a; padding: 12px; margin: 15px 0; border-radius: 7px; font-size: 12px; }
++.warning-box { background: #fff7e8; color: #8a5d16; padding: 12px; margin: 15px 0; border-radius: 7px; font-size: 12px; }
++.warning-box ul { margin: 6px 0 0; padding-left: 18px; }
++.link-button { border: 0; background: none; color: #6558d9; font-size: 11px; font-weight: 600; cursor: pointer; padding: 0; }
++.link-button.danger { color: #d65b68; }
++.slip-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; margin-top: 18px; }
++.slip-grid h3 { font-size: 13px; margin: 0 0 6px; color: #30354a; }
++.slip-table td { padding: 10px; }
++.slip-table td:last-child { text-align: right; }
++.slip-table tr.total td { font-weight: 700; color: #30354a; border-top: 1px solid #e5e5ed; }
++.net-pay { margin-top: 20px; background: #f4f2ff; border-radius: 10px; padding: 16px 20px; display: flex; justify-content: space-between; align-items: center; }
++.net-pay strong { font-size: 22px; color: #4c40b8; }
++.inline-form { display: flex; gap: 12px; align-items: flex-end; flex-wrap: wrap; }
++.inline-form label { display: flex; flex-direction: column; gap: 6px; font-size: 11px; font-weight: 600; color: #555a70; }
++.inline-form input { border: 1px solid #e5e5ed; border-radius: 7px; padding: 9px 11px; font-size: 12px; }
++.check-row { display: flex; gap: 8px; align-items: center; font-size: 12px; font-weight: 500; }
++.check-row input { width: auto; }
++.num { text-align: right; }
++@media (max-width: 700px) { .slip-grid { grid-template-columns: 1fr; } }
+diff --git a/frontend/src/App.tsx b/frontend/src/App.tsx
+index 8340bdf..0782cf4 100644
+--- a/frontend/src/App.tsx
++++ b/frontend/src/App.tsx
+@@ -6,6 +6,8 @@ import LeaveReview from "./pages/teamlead/LeaveReview";
+ import LeaveApprovals from "./pages/admin/LeaveApprovals";
+ import Attendance from "./pages/employee/Attendance";
+ import AttendanceOverview from "./pages/admin/AttendanceOverview";
++import Payroll from "./pages/admin/Payroll";
++import MyPayslips from "./pages/employee/MyPayslips";
+ import { getLeaveReviewQueue } from "./services/LeaveApi";
+ 
+ type AuthUser = {
+@@ -564,6 +566,13 @@ if (currentUser.role.toLowerCase() !== "admin") {
+   ◷ <span>Attendance</span>
+ </div>
+ 
++<div
++  className={`nav-item ${activePage === "payslips" ? "selected" : ""}`}
++  onClick={() => setActivePage("payslips")}
++>
++  ₹ <span>My Payslips</span>
++</div>
++
+ {canReviewLeaves && (
+   <div
+     className={`nav-item ${activePage === "team-lead-reviews" ? "selected" : ""}`}
+@@ -588,6 +597,8 @@ if (currentUser.role.toLowerCase() !== "admin") {
+       <main className="main-content">
+   {activePage === "attendance" ? (
+     <Attendance token={token!} />
++  ) : activePage === "payslips" ? (
++    <MyPayslips token={token!} />
+   ) : activePage === "apply-leave" ? (
+     <LeaveApply token={token!} />
+   ) : activePage === "my-leaves" ? (
+@@ -723,6 +734,12 @@ if (currentUser.role.toLowerCase() !== "admin") {
+ >
+   ▧ <span>Leave Approvals</span>
+ </div>
++        <div
++          className={`nav-item ${activePage === "payroll" ? "selected" : ""}`}
++          onClick={() => setActivePage("payroll")}
++        >
++          ₹ <span>Payroll</span>
++        </div>
+           </>
+ )}
+ 
+@@ -753,6 +770,8 @@ if (currentUser.role.toLowerCase() !== "admin") {
+       <main className="main-content">
+         {activePage === "attendance" ? (
+   <AttendanceOverview token={token!} />
++) : activePage === "payroll" ? (
++  <Payroll token={token!} />
+ ) : activePage === "leave-approvals" ? (
+   <LeaveApprovals token={token!} />
+ ) : activePage === "departments" ? (
+diff --git a/frontend/src/components/PayslipView.tsx b/frontend/src/components/PayslipView.tsx
+new file mode 100644
+index 0000000..5d8d84f
+--- /dev/null
++++ b/frontend/src/components/PayslipView.tsx
+@@ -0,0 +1,97 @@
++import type { ReactNode } from "react";
++import type { Payslip } from "../types/Payroll";
++import { formatMoney, formatMonth } from "../utils/format";
++
++interface Props {
++  payslip: Payslip;
++  children?: ReactNode;
++}
++
++function Row({ label, value }: { label: string; value: number }) {
++  return (
++    <tr>
++      <td>{label}</td>
++      <td>{formatMoney(value)}</td>
++    </tr>
++  );
++}
++
++export default function PayslipView({ payslip: p, children }: Props) {
++  return (
++    <div className="employee-panel" style={{ marginTop: 20 }}>
++      <div className="panel-heading">
++        <div>
++          <h2>
++            {p.employee_name} · {formatMonth(p.month)}
++          </h2>
++          <p>
++            {p.employee_code}
++            {p.designation ? ` · ${p.designation}` : ""}
++          </p>
++        </div>
++        <span className={p.status === "Finalized" ? "pill pill-green" : "pill pill-orange"}>
++          {p.status}
++        </span>
++      </div>
++
++      <p className="muted">
++        Paid days <strong>{p.paid_days}</strong> of {p.month_days} · Loss of pay{" "}
++        <strong>{p.lop_days}</strong> · Paid leave <strong>{p.paid_leave_days}</strong> · Days
++        worked <strong>{p.days_present}</strong> of {p.working_days} working days
++        {p.pre_joining_days > 0 && <> · Before joining {p.pre_joining_days}</>}
++        {p.missed_checkouts > 0 && <> · Missed check-outs {p.missed_checkouts}</>}
++      </p>
++
++      <div className="slip-grid">
++        <div>
++          <h3>Earnings</h3>
++          <table className="slip-table">
++            <tbody>
++              <Row label="Basic" value={p.basic} />
++              <Row label="HRA" value={p.hra} />
++              <Row label="Special allowance" value={p.special_allowance} />
++              <Row label="Other allowance" value={p.other_allowance} />
++              {p.other_earnings > 0 && <Row label="Other earnings" value={p.other_earnings} />}
++              <tr className="total">
++                <td>Gross earnings</td>
++                <td>{formatMoney(p.gross_earnings)}</td>
++              </tr>
++            </tbody>
++          </table>
++        </div>
++
++        <div>
++          <h3>Deductions</h3>
++          <table className="slip-table">
++            <tbody>
++              <Row label="Provident Fund (employee)" value={p.pf_employee} />
++              <Row label="ESI (employee)" value={p.esi_employee} />
++              <Row label="Professional tax" value={p.professional_tax} />
++              <Row label="Income tax (TDS)" value={p.tds} />
++              {p.other_deductions > 0 && (
++                <Row label="Other deductions" value={p.other_deductions} />
++              )}
++              <tr className="total">
++                <td>Total deductions</td>
++                <td>{formatMoney(p.total_deductions)}</td>
++              </tr>
++            </tbody>
++          </table>
++        </div>
++      </div>
++
++      <div className="net-pay">
++        <span>Net pay</span>
++        <strong>{formatMoney(p.net_pay)}</strong>
++      </div>
++
++      <p className="muted" style={{ marginTop: 14 }}>
++        Employer contributions (not deducted from you): PF {formatMoney(p.pf_employer)} · ESI{" "}
++        {formatMoney(p.esi_employer)}
++      </p>
++      {p.remarks && <p className="muted">Note: {p.remarks}</p>}
++
++      {children}
++    </div>
++  );
++}
+diff --git a/frontend/src/pages/admin/AttendanceOverview.tsx b/frontend/src/pages/admin/AttendanceOverview.tsx
+index 87ba520..ad920a4 100644
+--- a/frontend/src/pages/admin/AttendanceOverview.tsx
++++ b/frontend/src/pages/admin/AttendanceOverview.tsx
+@@ -1,9 +1,7 @@
+ import { useEffect, useState } from "react";
+-import {
+-  getDailyAttendance,
+-  getMonthlySummary,
+-} from "../../services/AttendanceApi";
++import { getDailyAttendance, getMonthlySummary } from "../../services/AttendanceApi";
+ import type { DailyResponse, SummaryResponse } from "../../types/Attendance";
++import { formatHours, formatMinutes, formatTime } from "../../utils/format";
+ 
+ interface Props {
+   token: string;
+@@ -18,14 +16,6 @@ function todayString() {
+   return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+ }
+ 
+-function formatTime(value: string | null) {
+-  if (!value) return "—";
+-  return new Date(value).toLocaleTimeString([], {
+-    hour: "2-digit",
+-    minute: "2-digit",
+-  });
+-}
+-
+ export default function AttendanceOverview({ token }: Props) {
+   const [tab, setTab] = useState<"daily" | "monthly">("daily");
+   const [day, setDay] = useState(todayString());
+@@ -65,7 +55,7 @@ export default function AttendanceOverview({ token }: Props) {
+         </div>
+       </div>
+ 
+-      <div className="actions">
++      <div className="tab-row">
+         <button
+           className={tab === "daily" ? "primary-button" : "secondary-button"}
+           onClick={() => setTab("daily")}
+@@ -96,23 +86,25 @@ export default function AttendanceOverview({ token }: Props) {
+       {message && <p className="error-message">{message}</p>}
+ 
+       {tab === "daily" && daily && (
+-        <>
+-          <p>
++        <div className="employee-panel">
++          <p className="muted">
+             Present: <strong>{daily.totals.present}</strong> · On leave:{" "}
+             <strong>{daily.totals.on_leave}</strong> · Absent:{" "}
+             <strong>{daily.totals.absent}</strong>
+           </p>
+-          <div className="employee-table">
++          <div className="table-wrap">
+             <table>
+               <thead>
+                 <tr>
+-                  <th>Employee ID</th>
+-                  <th>Name</th>
+-                  <th>Status</th>
+-                  <th>Check in</th>
+-                  <th>Check out</th>
+-                  <th>Mode</th>
+-                  <th>Hours</th>
++                  <th>EMPLOYEE ID</th>
++                  <th>NAME</th>
++                  <th>STATUS</th>
++                  <th>FIRST IN</th>
++                  <th>LAST OUT</th>
++                  <th>SESSIONS</th>
++                  <th>BREAKS</th>
++                  <th>WORKED</th>
++                  <th>MODE</th>
+                 </tr>
+               </thead>
+               <tbody>
+@@ -120,53 +112,75 @@ export default function AttendanceOverview({ token }: Props) {
+                   <tr key={row.employee_id}>
+                     <td>{row.employee_code}</td>
+                     <td>{row.name}</td>
+-                    <td>{row.status}</td>
+-                    <td>{formatTime(row.check_in)}</td>
+-                    <td>{formatTime(row.check_out)}</td>
++                    <td>
++                      {row.working_now ? (
++                        <span className="pill pill-green">Working now</span>
++                      ) : (
++                        <span
++                          className={
++                            row.status === "Present"
++                              ? "pill pill-blue"
++                              : row.status === "On Leave"
++                                ? "pill pill-orange"
++                                : "pill pill-red"
++                          }
++                        >
++                          {row.status}
++                        </span>
++                      )}
++                    </td>
++                    <td>{formatTime(row.first_check_in)}</td>
++                    <td>{formatTime(row.last_check_out)}</td>
++                    <td>{row.session_count || "—"}</td>
++                    <td>{formatMinutes(row.break_minutes)}</td>
++                    <td>{formatHours(row.worked_hours)}</td>
+                     <td>{row.work_mode ?? "—"}</td>
+-                    <td>{row.hours_worked ?? "—"}</td>
+                   </tr>
+                 ))}
+                 {daily.rows.length === 0 && (
+                   <tr>
+-                    <td colSpan={7}>No active employees found.</td>
++                    <td colSpan={9}>No active employees found.</td>
+                   </tr>
+                 )}
+               </tbody>
+             </table>
+           </div>
+-        </>
++        </div>
+       )}
+ 
+       {tab === "monthly" && summary && (
+-        <div className="employee-table">
+-          <table>
+-            <thead>
+-              <tr>
+-                <th>Employee ID</th>
+-                <th>Name</th>
+-                <th>Days present</th>
+-                <th>WFH days</th>
+-                <th>Total hours</th>
+-              </tr>
+-            </thead>
+-            <tbody>
+-              {summary.rows.map((row) => (
+-                <tr key={row.employee_id}>
+-                  <td>{row.employee_code}</td>
+-                  <td>{row.name}</td>
+-                  <td>{row.days_present}</td>
+-                  <td>{row.wfh_days}</td>
+-                  <td>{row.total_hours}</td>
+-                </tr>
+-              ))}
+-              {summary.rows.length === 0 && (
++        <div className="employee-panel">
++          <div className="table-wrap">
++            <table>
++              <thead>
+                 <tr>
+-                  <td colSpan={5}>No active employees found.</td>
++                  <th>EMPLOYEE ID</th>
++                  <th>NAME</th>
++                  <th>DAYS PRESENT</th>
++                  <th>WFH DAYS</th>
++                  <th>TOTAL WORKED</th>
++                  <th>MISSED CHECK-OUTS</th>
+                 </tr>
+-              )}
+-            </tbody>
+-          </table>
++              </thead>
++              <tbody>
++                {summary.rows.map((row) => (
++                  <tr key={row.employee_id}>
++                    <td>{row.employee_code}</td>
++                    <td>{row.name}</td>
++                    <td>{row.days_present}</td>
++                    <td>{row.wfh_days}</td>
++                    <td>{formatHours(row.total_hours)}</td>
++                    <td>{row.missed_checkouts || "—"}</td>
++                  </tr>
++                ))}
++                {summary.rows.length === 0 && (
++                  <tr>
++                    <td colSpan={6}>No active employees found.</td>
++                  </tr>
++                )}
++              </tbody>
++            </table>
++          </div>
+         </div>
+       )}
+     </section>
+diff --git a/frontend/src/pages/admin/Payroll.tsx b/frontend/src/pages/admin/Payroll.tsx
+new file mode 100644
+index 0000000..a06e21e
+--- /dev/null
++++ b/frontend/src/pages/admin/Payroll.tsx
+@@ -0,0 +1,48 @@
++import { useState } from "react";
++import Holidays from "./payroll/Holidays";
++import PayrollRun from "./payroll/PayrollRun";
++import SalaryStructures from "./payroll/SalaryStructures";
++
++interface Props {
++  token: string;
++}
++
++type Tab = "run" | "structures" | "holidays";
++
++export default function Payroll({ token }: Props) {
++  const [tab, setTab] = useState<Tab>("run");
++
++  const tabs: { id: Tab; label: string }[] = [
++    { id: "run", label: "Payroll run" },
++    { id: "structures", label: "Salary structures" },
++    { id: "holidays", label: "Holidays" },
++  ];
++
++  return (
++    <section className="content-section">
++      <div className="page-header">
++        <div>
++          <span className="breadcrumb">Workspace / Payroll</span>
++          <h1>Payroll</h1>
++          <p>Set salaries and holidays, run monthly payroll, and publish payslips.</p>
++        </div>
++      </div>
++
++      <div className="tab-row">
++        {tabs.map((t) => (
++          <button
++            key={t.id}
++            className={tab === t.id ? "primary-button" : "secondary-button"}
++            onClick={() => setTab(t.id)}
++          >
++            {t.label}
++          </button>
++        ))}
++      </div>
++
++      {tab === "run" && <PayrollRun token={token} />}
++      {tab === "structures" && <SalaryStructures token={token} />}
++      {tab === "holidays" && <Holidays token={token} />}
++    </section>
++  );
++}
+diff --git a/frontend/src/pages/admin/payroll/Holidays.tsx b/frontend/src/pages/admin/payroll/Holidays.tsx
+new file mode 100644
+index 0000000..4a45edb
+--- /dev/null
++++ b/frontend/src/pages/admin/payroll/Holidays.tsx
+@@ -0,0 +1,119 @@
++import { useEffect, useState } from "react";
++import { addHoliday, deleteHoliday, getHolidays } from "../../../services/PayrollApi";
++import type { Holiday } from "../../../types/Payroll";
++
++interface Props {
++  token: string;
++}
++
++export default function Holidays({ token }: Props) {
++  const [year, setYear] = useState(new Date().getFullYear());
++  const [holidays, setHolidays] = useState<Holiday[]>([]);
++  const [date, setDate] = useState("");
++  const [name, setName] = useState("");
++  const [message, setMessage] = useState("");
++  const [reloadKey, setReloadKey] = useState(0);
++
++  useEffect(() => {
++    let active = true;
++    getHolidays(token, year)
++      .then((data) => active && setHolidays(data))
++      .catch((error) => {
++        if (active) setMessage(error instanceof Error ? error.message : "Could not load holidays");
++      });
++    return () => {
++      active = false;
++    };
++  }, [token, year, reloadKey]);
++
++  async function handleAdd() {
++    setMessage("");
++    try {
++      await addHoliday(token, date, name);
++      setDate("");
++      setName("");
++      setReloadKey((key) => key + 1);
++    } catch (error) {
++      setMessage(error instanceof Error ? error.message : "Could not add holiday");
++    }
++  }
++
++  async function handleDelete(id: number) {
++    setMessage("");
++    try {
++      await deleteHoliday(token, id);
++      setReloadKey((key) => key + 1);
++    } catch (error) {
++      setMessage(error instanceof Error ? error.message : "Could not delete holiday");
++    }
++  }
++
++  return (
++    <div className="employee-panel">
++      <div className="panel-heading">
++        <div>
++          <h2>Company holidays</h2>
++          <p>Holidays are not counted as loss of pay. Weekends are off by default (Sat and Sun).</p>
++        </div>
++        <input
++          type="number"
++          value={year}
++          min={2020}
++          max={2100}
++          style={{ width: 90 }}
++          onChange={(e) => e.target.value && setYear(Number(e.target.value))}
++        />
++      </div>
++
++      {message && <p className="error-message">{message}</p>}
++
++      <div className="inline-form" style={{ margin: "18px 0" }}>
++        <label>
++          Date
++          <input type="date" value={date} onChange={(e) => setDate(e.target.value)} />
++        </label>
++        <label>
++          Name
++          <input
++            value={name}
++            placeholder="e.g. Sankranti"
++            onChange={(e) => setName(e.target.value)}
++          />
++        </label>
++        <button className="primary-button" disabled={!date || !name.trim()} onClick={handleAdd}>
++          Add holiday
++        </button>
++      </div>
++
++      <div className="table-wrap">
++        <table>
++          <thead>
++            <tr>
++              <th>DATE</th>
++              <th>NAME</th>
++              <th />
++            </tr>
++          </thead>
++          <tbody>
++            {holidays.map((holiday) => (
++              <tr key={holiday.id}>
++                <td>{holiday.holiday_date}</td>
++                <td>{holiday.name}</td>
++                <td>
++                  <button className="link-button danger" onClick={() => handleDelete(holiday.id)}>
++                    Delete
++                  </button>
++                </td>
++              </tr>
++            ))}
++            {holidays.length === 0 && (
++              <tr>
++                <td colSpan={3}>No holidays added for {year}.</td>
++              </tr>
++            )}
++          </tbody>
++        </table>
++      </div>
++    </div>
++  );
++}
+diff --git a/frontend/src/pages/admin/payroll/PayrollRun.tsx b/frontend/src/pages/admin/payroll/PayrollRun.tsx
+new file mode 100644
+index 0000000..737e632
+--- /dev/null
++++ b/frontend/src/pages/admin/payroll/PayrollRun.tsx
+@@ -0,0 +1,315 @@
++import { useEffect, useState } from "react";
++import PayslipView from "../../../components/PayslipView";
++import {
++  adjustPayslip,
++  finalizeMonth,
++  getPayslips,
++  reopenMonth,
++  runPayroll,
++} from "../../../services/PayrollApi";
++import type { Payslip, PayslipList, RunResult } from "../../../types/Payroll";
++import { formatMoney } from "../../../utils/format";
++
++interface Props {
++  token: string;
++}
++
++function lastMonth() {
++  const now = new Date();
++  const d = new Date(now.getFullYear(), now.getMonth() - 1, 1);
++  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
++}
++
++function AdjustForm({
++  payslip,
++  token,
++  onSaved,
++  onError,
++}: {
++  payslip: Payslip;
++  token: string;
++  onSaved: () => void;
++  onError: (message: string) => void;
++}) {
++  const [lop, setLop] = useState(payslip.lop_override === null ? "" : String(payslip.lop_override));
++  const [earnings, setEarnings] = useState(String(payslip.other_earnings));
++  const [deductions, setDeductions] = useState(String(payslip.other_deductions));
++  const [remarks, setRemarks] = useState(payslip.remarks ?? "");
++
++  async function save() {
++    try {
++      await adjustPayslip(token, payslip.id, {
++        lop_days_override: lop === "" ? null : Number(lop),
++        other_earnings: Number(earnings || 0),
++        other_deductions: Number(deductions || 0),
++        remarks: remarks.trim() === "" ? null : remarks.trim(),
++      });
++      onSaved();
++    } catch (error) {
++      onError(error instanceof Error ? error.message : "Could not save adjustment");
++    }
++  }
++
++  return (
++    <div style={{ marginTop: 22, borderTop: "1px solid #eeeef3", paddingTop: 18 }}>
++      <h3 style={{ fontSize: 13, margin: "0 0 4px" }}>Adjust this payslip</h3>
++      <p className="muted" style={{ marginTop: 0 }}>
++        Use this to correct loss of pay (for example a verified missed check-out) or add a bonus or
++        recovery.
++      </p>
++      <div className="inline-form">
++        <label>
++          Loss of pay days
++          <input
++            type="number"
++            min={0}
++            step={0.5}
++            placeholder={`Auto (${payslip.lop_days})`}
++            value={lop}
++            onChange={(e) => setLop(e.target.value)}
++          />
++        </label>
++        <label>
++          Other earnings (₹)
++          <input type="number" min={0} value={earnings} onChange={(e) => setEarnings(e.target.value)} />
++        </label>
++        <label>
++          Other deductions (₹)
++          <input
++            type="number"
++            min={0}
++            value={deductions}
++            onChange={(e) => setDeductions(e.target.value)}
++          />
++        </label>
++        <label>
++          Remarks
++          <input value={remarks} onChange={(e) => setRemarks(e.target.value)} />
++        </label>
++        <button className="primary-button" onClick={save}>
++          Save adjustment
++        </button>
++      </div>
++    </div>
++  );
++}
++
++export default function PayrollRun({ token }: Props) {
++  const [month, setMonth] = useState(lastMonth());
++  const [data, setData] = useState<PayslipList | null>(null);
++  const [runInfo, setRunInfo] = useState<RunResult | null>(null);
++  const [selectedId, setSelectedId] = useState<number | null>(null);
++  const [message, setMessage] = useState("");
++  const [notice, setNotice] = useState("");
++  const [busy, setBusy] = useState(false);
++  const [reloadKey, setReloadKey] = useState(0);
++
++  useEffect(() => {
++    let active = true;
++    getPayslips(token, month)
++      .then((result: PayslipList) => {
++        if (!active) return;
++        setData(result);
++        setMessage("");
++      })
++      .catch((error) => {
++        if (active) setMessage(error instanceof Error ? error.message : "Could not load payslips");
++      });
++    return () => {
++      active = false;
++    };
++  }, [token, month, reloadKey]);
++
++  async function act(action: () => Promise<unknown>, success?: (result: never) => void) {
++    setBusy(true);
++    setMessage("");
++    setNotice("");
++    try {
++      const result = await action();
++      success?.(result as never);
++      setReloadKey((key) => key + 1);
++    } catch (error) {
++      setMessage(error instanceof Error ? error.message : "Action failed");
++    } finally {
++      setBusy(false);
++    }
++  }
++
++  const selected = data?.payslips.find((p) => p.id === selectedId) ?? null;
++  const hasDrafts = data?.payslips.some((p) => p.status === "Draft") ?? false;
++
++  return (
++    <>
++      <div className="employee-panel">
++        <div className="panel-heading">
++          <div>
++            <h2>Monthly payroll</h2>
++            <p>
++              Run payroll for a completed month. Attendance, leave and holidays are applied
++              automatically.
++            </p>
++          </div>
++        </div>
++
++        <div className="tab-row">
++          <input
++            type="month"
++            value={month}
++            onChange={(e) => {
++              if (e.target.value) {
++                setMonth(e.target.value);
++                setRunInfo(null);
++                setSelectedId(null);
++              }
++            }}
++          />
++          <button
++            className="primary-button"
++            disabled={busy}
++            onClick={() => act(() => runPayroll(token, month), (r) => setRunInfo(r as RunResult))}
++          >
++            {data && data.payslips.length > 0 ? "Re-run payroll" : "Run payroll"}
++          </button>
++          {hasDrafts && (
++            <button
++              className="secondary-button"
++              disabled={busy}
++              onClick={() =>
++                act(
++                  () => finalizeMonth(token, month),
++                  (r) => setNotice((r as { message: string }).message),
++                )
++              }
++            >
++              Finalize all
++            </button>
++          )}
++          {data?.all_finalized && (
++            <button
++              className="secondary-button"
++              disabled={busy}
++              onClick={() =>
++                act(
++                  () => reopenMonth(token, month),
++                  (r) => setNotice((r as { message: string }).message),
++                )
++              }
++            >
++              Reopen month
++            </button>
++          )}
++        </div>
++
++        {message && <p className="error-message">{message}</p>}
++        {notice && <p className="notice">{notice}</p>}
++
++        {runInfo && (
++          <>
++            {runInfo.missing_structure.length > 0 && (
++              <div className="warning-box">
++                <strong>No salary structure, so skipped:</strong> {runInfo.missing_structure.join(", ")}
++              </div>
++            )}
++            {runInfo.review_flags.length > 0 && (
++              <div className="warning-box">
++                <strong>Please review before finalizing.</strong> These employees have days with a
++                missed check-out, which count as loss of pay unless you adjust them:
++                <ul>
++                  {runInfo.review_flags.map((flag) => (
++                    <li key={flag.employee}>
++                      {flag.employee}: {flag.missed_checkouts} day(s)
++                    </li>
++                  ))}
++                </ul>
++              </div>
++            )}
++            {runInfo.skipped_finalized.length > 0 && (
++              <div className="warning-box">
++                Already finalized and left unchanged: {runInfo.skipped_finalized.join(", ")}
++              </div>
++            )}
++          </>
++        )}
++
++        {data && data.payslips.length > 0 && (
++          <>
++            <p className="muted">
++              Gross <strong>{formatMoney(data.totals.gross)}</strong> · Deductions{" "}
++              <strong>{formatMoney(data.totals.deductions)}</strong> · Net pay{" "}
++              <strong>{formatMoney(data.totals.net)}</strong> · Employer PF + ESI{" "}
++              <strong>{formatMoney(data.totals.employer_cost)}</strong>
++            </p>
++            <div className="table-wrap">
++              <table>
++                <thead>
++                  <tr>
++                    <th>EMPLOYEE</th>
++                    <th className="num">PAID DAYS</th>
++                    <th className="num">LOP</th>
++                    <th className="num">GROSS</th>
++                    <th className="num">DEDUCTIONS</th>
++                    <th className="num">NET PAY</th>
++                    <th>STATUS</th>
++                    <th />
++                  </tr>
++                </thead>
++                <tbody>
++                  {data.payslips.map((p) => (
++                    <tr key={p.id}>
++                      <td>
++                        <strong>{p.employee_name}</strong>
++                        <br />
++                        <small>{p.employee_code}</small>
++                        {p.missed_checkouts > 0 && (
++                          <>
++                            {" "}
++                            <span className="pill pill-red">{p.missed_checkouts} missed check-out</span>
++                          </>
++                        )}
++                      </td>
++                      <td className="num">{p.paid_days}</td>
++                      <td className="num">{p.lop_days}</td>
++                      <td className="num">{formatMoney(p.gross_earnings)}</td>
++                      <td className="num">{formatMoney(p.total_deductions)}</td>
++                      <td className="num">
++                        <strong>{formatMoney(p.net_pay)}</strong>
++                      </td>
++                      <td>
++                        <span className={p.status === "Finalized" ? "pill pill-green" : "pill pill-orange"}>
++                          {p.status}
++                        </span>
++                      </td>
++                      <td>
++                        <button className="link-button" onClick={() => setSelectedId(p.id)}>
++                          View
++                        </button>
++                      </td>
++                    </tr>
++                  ))}
++                </tbody>
++              </table>
++            </div>
++          </>
++        )}
++
++        {data && data.payslips.length === 0 && !message && (
++          <p className="muted">No payroll has been run for this month yet.</p>
++        )}
++      </div>
++
++      {selected && (
++        <PayslipView payslip={selected}>
++          {selected.status === "Draft" && (
++            <AdjustForm
++              key={`${selected.id}-${selected.net_pay}-${selected.lop_override}`}
++              payslip={selected}
++              token={token}
++              onSaved={() => setReloadKey((key) => key + 1)}
++              onError={setMessage}
++            />
++          )}
++        </PayslipView>
++      )}
++    </>
++  );
++}
+diff --git a/frontend/src/pages/admin/payroll/SalaryStructures.tsx b/frontend/src/pages/admin/payroll/SalaryStructures.tsx
+new file mode 100644
+index 0000000..705429f
+--- /dev/null
++++ b/frontend/src/pages/admin/payroll/SalaryStructures.tsx
+@@ -0,0 +1,241 @@
++import { useEffect, useState } from "react";
++import { getStructures, saveStructure } from "../../../services/PayrollApi";
++import type { StructureInput, StructureRow } from "../../../types/Payroll";
++import { formatMoney } from "../../../utils/format";
++
++interface Props {
++  token: string;
++}
++
++interface FormState {
++  basic: string;
++  hra: string;
++  special_allowance: string;
++  other_allowance: string;
++  pf_enabled: boolean;
++  pf_on_actual_wages: boolean;
++  tds_override: string;
++}
++
++function toForm(row: StructureRow): FormState {
++  const s = row.structure;
++  return {
++    basic: s ? String(s.basic) : "",
++    hra: s ? String(s.hra) : "0",
++    special_allowance: s ? String(s.special_allowance) : "0",
++    other_allowance: s ? String(s.other_allowance) : "0",
++    pf_enabled: s ? s.pf_enabled : true,
++    pf_on_actual_wages: s ? s.pf_on_actual_wages : false,
++    tds_override: s && s.tds_monthly_override !== null ? String(s.tds_monthly_override) : "",
++  };
++}
++
++export default function SalaryStructures({ token }: Props) {
++  const [rows, setRows] = useState<StructureRow[]>([]);
++  const [editing, setEditing] = useState<StructureRow | null>(null);
++  const [form, setForm] = useState<FormState | null>(null);
++  const [message, setMessage] = useState("");
++  const [warnings, setWarnings] = useState<string[]>([]);
++  const [reloadKey, setReloadKey] = useState(0);
++
++  useEffect(() => {
++    let active = true;
++    getStructures(token)
++      .then((data) => active && setRows(data))
++      .catch((error) => {
++        if (active) setMessage(error instanceof Error ? error.message : "Could not load structures");
++      });
++    return () => {
++      active = false;
++    };
++  }, [token, reloadKey]);
++
++  function openEditor(row: StructureRow) {
++    setEditing(row);
++    setForm(toForm(row));
++    setMessage("");
++  }
++
++  function closeEditor() {
++    setEditing(null);
++    setForm(null);
++  }
++
++  async function handleSave() {
++    if (!editing || !form) return;
++
++    const body: StructureInput = {
++      basic: Number(form.basic),
++      hra: Number(form.hra || 0),
++      special_allowance: Number(form.special_allowance || 0),
++      other_allowance: Number(form.other_allowance || 0),
++      pf_enabled: form.pf_enabled,
++      pf_on_actual_wages: form.pf_on_actual_wages,
++      tds_monthly_override: form.tds_override === "" ? null : Number(form.tds_override),
++    };
++
++    try {
++      const result = await saveStructure(token, editing.employee_id, body);
++      setWarnings(result.warnings);
++      closeEditor();
++      setReloadKey((key) => key + 1);
++    } catch (error) {
++      setMessage(error instanceof Error ? error.message : "Could not save");
++    }
++  }
++
++  function field(name: "basic" | "hra" | "special_allowance" | "other_allowance", label: string) {
++    return (
++      <label>
++        {label}
++        <input
++          type="number"
++          min={0}
++          value={form ? form[name] : ""}
++          onChange={(e) => setForm((f) => (f ? { ...f, [name]: e.target.value } : f))}
++        />
++      </label>
++    );
++  }
++
++  return (
++    <div className="employee-panel">
++      <div className="panel-heading">
++        <div>
++          <h2>Salary structures</h2>
++          <p>Monthly amounts per employee. Payroll cannot run for employees without one.</p>
++        </div>
++      </div>
++
++      {warnings.length > 0 && (
++        <div className="warning-box">
++          <strong>Saved, with a note:</strong>
++          <ul>
++            {warnings.map((w) => (
++              <li key={w}>{w}</li>
++            ))}
++          </ul>
++        </div>
++      )}
++      {message && !editing && <p className="error-message">{message}</p>}
++
++      <div className="table-wrap">
++        <table>
++          <thead>
++            <tr>
++              <th>EMPLOYEE</th>
++              <th className="num">BASIC</th>
++              <th className="num">HRA</th>
++              <th className="num">SPECIAL</th>
++              <th className="num">OTHER</th>
++              <th className="num">GROSS / MONTH</th>
++              <th />
++            </tr>
++          </thead>
++          <tbody>
++            {rows.map((row) => (
++              <tr key={row.employee_id}>
++                <td>
++                  <div className="employee-cell">
++                    <div>
++                      <strong>{row.name}</strong>
++                      <br />
++                      <small>{row.employee_code}</small>
++                    </div>
++                  </div>
++                </td>
++                {row.structure ? (
++                  <>
++                    <td className="num">{formatMoney(row.structure.basic)}</td>
++                    <td className="num">{formatMoney(row.structure.hra)}</td>
++                    <td className="num">{formatMoney(row.structure.special_allowance)}</td>
++                    <td className="num">{formatMoney(row.structure.other_allowance)}</td>
++                    <td className="num">
++                      <strong>{formatMoney(row.structure.gross)}</strong>
++                    </td>
++                  </>
++                ) : (
++                  <td colSpan={5}>
++                    <span className="pill pill-orange">Not set</span>
++                  </td>
++                )}
++                <td>
++                  <button className="link-button" onClick={() => openEditor(row)}>
++                    {row.structure ? "Edit" : "Set salary"}
++                  </button>
++                </td>
++              </tr>
++            ))}
++            {rows.length === 0 && (
++              <tr>
++                <td colSpan={7}>No active employees found.</td>
++              </tr>
++            )}
++          </tbody>
++        </table>
++      </div>
++
++      {editing && form && (
++        <div className="modal-backdrop">
++          <div className="employee-form">
++            <div className="form-heading">
++              <div>
++                <h2>Salary structure</h2>
++                <p>
++                  {editing.name} · {editing.employee_code}
++                </p>
++              </div>
++              <button className="close-button" onClick={closeEditor}>
++                ×
++              </button>
++            </div>
++
++            {message && <p className="error-message">{message}</p>}
++
++            <div className="form-grid">
++              {field("basic", "Basic (₹ / month)")}
++              {field("hra", "HRA (₹ / month)")}
++              {field("special_allowance", "Special allowance (₹ / month)")}
++              {field("other_allowance", "Other allowance (₹ / month)")}
++              <label className="check-row">
++                <input
++                  type="checkbox"
++                  checked={form.pf_enabled}
++                  onChange={(e) => setForm({ ...form, pf_enabled: e.target.checked })}
++                />
++                Deduct Provident Fund
++              </label>
++              <label className="check-row">
++                <input
++                  type="checkbox"
++                  checked={form.pf_on_actual_wages}
++                  onChange={(e) => setForm({ ...form, pf_on_actual_wages: e.target.checked })}
++                />
++                PF on actual basic (not capped at ₹25,000)
++              </label>
++              <label style={{ gridColumn: "1 / -1" }}>
++                Monthly income tax (TDS) override, optional
++                <input
++                  type="number"
++                  min={0}
++                  placeholder="Leave empty to estimate automatically"
++                  value={form.tds_override}
++                  onChange={(e) => setForm({ ...form, tds_override: e.target.value })}
++                />
++              </label>
++            </div>
++
++            <div className="form-actions">
++              <button className="secondary-button" onClick={closeEditor}>
++                Cancel
++              </button>
++              <button className="primary-button" onClick={handleSave}>
++                Save
++              </button>
++            </div>
++          </div>
++        </div>
++      )}
++    </div>
++  );
++}
+diff --git a/frontend/src/pages/employee/Attendance.tsx b/frontend/src/pages/employee/Attendance.tsx
+index 9f42dd1..e3154a7 100644
+--- a/frontend/src/pages/employee/Attendance.tsx
++++ b/frontend/src/pages/employee/Attendance.tsx
+@@ -5,10 +5,8 @@ import {
+   getMyAttendance,
+   getTodayAttendance,
+ } from "../../services/AttendanceApi";
+-import type {
+-  AttendanceRecord,
+-  MyAttendanceResponse,
+-} from "../../types/Attendance";
++import type { MyAttendanceResponse, TodayResponse } from "../../types/Attendance";
++import { formatHours, formatMinutes, formatTime } from "../../utils/format";
+ 
+ interface Props {
+   token: string;
+@@ -19,31 +17,28 @@ function currentMonth() {
+   return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+ }
+ 
+-function formatTime(value: string | null) {
+-  if (!value) return "—";
+-  return new Date(value).toLocaleTimeString([], {
+-    hour: "2-digit",
+-    minute: "2-digit",
+-  });
+-}
++const STATUS_LABEL = {
++  not_started: { text: "Not started", className: "pill pill-grey" },
++  working: { text: "Working", className: "pill pill-green" },
++  checked_out: { text: "On break / checked out", className: "pill pill-orange" },
++};
+ 
+ export default function Attendance({ token }: Props) {
+-  const [today, setToday] = useState<AttendanceRecord | null>(null);
++  const [today, setToday] = useState<TodayResponse | null>(null);
+   const [history, setHistory] = useState<MyAttendanceResponse | null>(null);
+   const [month, setMonth] = useState(currentMonth());
+   const [workMode, setWorkMode] = useState("Office");
+   const [message, setMessage] = useState("");
+   const [busy, setBusy] = useState(false);
+-
+   const [reloadKey, setReloadKey] = useState(0);
+ 
+   useEffect(() => {
+     let active = true;
+ 
+     Promise.all([getTodayAttendance(token), getMyAttendance(token, month)])
+-      .then(([todayRecord, monthData]) => {
++      .then(([todayData, monthData]) => {
+         if (!active) return;
+-        setToday(todayRecord);
++        setToday(todayData);
+         setHistory(monthData);
+         setMessage("");
+       })
+@@ -71,8 +66,8 @@ export default function Attendance({ token }: Props) {
+     }
+   }
+ 
+-  const checkedIn = today !== null;
+-  const checkedOut = today?.check_out != null;
++  const status = today?.status ?? "not_started";
++  const label = STATUS_LABEL[status];
+ 
+   return (
+     <section className="content-section">
+@@ -80,56 +75,79 @@ export default function Attendance({ token }: Props) {
+         <div>
+           <span className="breadcrumb">Workspace / Attendance</span>
+           <h1>Attendance</h1>
+-          <p>Check in and out, and review your attendance history.</p>
++          <p>Check in and out as often as you need. Breaks are the gaps between sessions.</p>
+         </div>
+       </div>
+ 
+       {message && <p className="error-message">{message}</p>}
+ 
+       <div className="employee-panel">
+-        <h2>Today</h2>
+-        {!checkedIn && (
+-          <p>
+-            <label>
+-              Working from{" "}
+-              <select value={workMode} onChange={(e) => setWorkMode(e.target.value)}>
+-                <option value="Office">Office</option>
+-                <option value="WFH">Home (WFH)</option>
+-              </select>
+-            </label>{" "}
++        <div className="panel-heading">
++          <h2>Today</h2>
++          <span className={label.className}>{label.text}</span>
++        </div>
++
++        <div className="tab-row">
++          {status === "working" ? (
+             <button
+               className="primary-button"
+               disabled={busy}
+-              onClick={() => handleAction(() => checkIn(token, workMode))}
++              onClick={() => handleAction(() => checkOut(token))}
+             >
+-              Check In
++              Check Out (break or end of day)
+             </button>
+-          </p>
+-        )}
+-        {checkedIn && (
+-          <>
+-            <p>
+-              Checked in at <strong>{formatTime(today.check_in)}</strong> ({today.work_mode})
+-            </p>
+-            {checkedOut ? (
+-              <p>
+-                Checked out at <strong>{formatTime(today.check_out)}</strong>
+-                {today.hours_worked !== null && <> — {today.hours_worked} hours worked</>}
+-              </p>
+-            ) : (
++          ) : (
++            <>
++              <select value={workMode} onChange={(e) => setWorkMode(e.target.value)}>
++                <option value="Office">Office</option>
++                <option value="WFH">Home (WFH)</option>
++              </select>
+               <button
+                 className="primary-button"
+                 disabled={busy}
+-                onClick={() => handleAction(() => checkOut(token))}
++                onClick={() => handleAction(() => checkIn(token, workMode))}
+               >
+-                Check Out
++                {status === "not_started" ? "Check In" : "Resume Work (Check In)"}
+               </button>
+-            )}
++            </>
++          )}
++        </div>
++
++        {today && today.session_count > 0 && (
++          <>
++            <p className="muted">
++              First in <strong>{formatTime(today.first_check_in)}</strong> · Worked{" "}
++              <strong>{formatHours(today.worked_hours)}</strong> · Breaks{" "}
++              <strong>{formatMinutes(today.break_minutes)}</strong> · Sessions{" "}
++              <strong>{today.session_count}</strong>
++            </p>
++            <div className="table-wrap">
++              <table>
++                <thead>
++                  <tr>
++                    <th>CHECK IN</th>
++                    <th>CHECK OUT</th>
++                    <th>DURATION</th>
++                    <th>MODE</th>
++                  </tr>
++                </thead>
++                <tbody>
++                  {today.sessions.map((session) => (
++                    <tr key={session.id}>
++                      <td>{formatTime(session.check_in)}</td>
++                      <td>{session.check_out ? formatTime(session.check_out) : "In progress"}</td>
++                      <td>{formatHours(session.hours)}</td>
++                      <td>{session.work_mode}</td>
++                    </tr>
++                  ))}
++                </tbody>
++              </table>
++            </div>
+           </>
+         )}
+       </div>
+ 
+-      <div className="employee-panel">
++      <div className="employee-panel" style={{ marginTop: 20 }}>
+         <div className="panel-heading">
+           <h2>Monthly history</h2>
+           <input
+@@ -141,39 +159,51 @@ export default function Attendance({ token }: Props) {
+ 
+         {history && (
+           <>
+-            <p>
++            <p className="muted">
+               Days present: <strong>{history.summary.days_present}</strong> · WFH days:{" "}
+-              <strong>{history.summary.wfh_days}</strong> · Total hours:{" "}
+-              <strong>{history.summary.total_hours}</strong>
++              <strong>{history.summary.wfh_days}</strong> · Total worked:{" "}
++              <strong>{formatHours(history.summary.total_hours)}</strong>
+               {history.summary.missed_checkouts > 0 && (
+-                <> · Missed check-outs: <strong>{history.summary.missed_checkouts}</strong></>
++                <>
++                  {" "}· Missed check-outs: <strong>{history.summary.missed_checkouts}</strong>
++                </>
+               )}
+             </p>
+ 
+-            <div className="employee-table">
++            <div className="table-wrap">
+               <table>
+                 <thead>
+                   <tr>
+-                    <th>Date</th>
+-                    <th>Check in</th>
+-                    <th>Check out</th>
+-                    <th>Mode</th>
+-                    <th>Hours</th>
++                    <th>DATE</th>
++                    <th>FIRST IN</th>
++                    <th>LAST OUT</th>
++                    <th>SESSIONS</th>
++                    <th>BREAKS</th>
++                    <th>WORKED</th>
++                    <th>MODE</th>
+                   </tr>
+                 </thead>
+                 <tbody>
+-                  {history.records.map((record) => (
+-                    <tr key={record.id}>
+-                      <td>{record.work_date}</td>
+-                      <td>{formatTime(record.check_in)}</td>
+-                      <td>{formatTime(record.check_out)}</td>
+-                      <td>{record.work_mode}</td>
+-                      <td>{record.hours_worked ?? "—"}</td>
++                  {history.days.map((day) => (
++                    <tr key={day.work_date}>
++                      <td>{day.work_date}</td>
++                      <td>{formatTime(day.first_check_in)}</td>
++                      <td>
++                        {day.missed_checkout ? (
++                          <span className="pill pill-red">Missed check-out</span>
++                        ) : (
++                          formatTime(day.last_check_out)
++                        )}
++                      </td>
++                      <td>{day.session_count}</td>
++                      <td>{formatMinutes(day.break_minutes)}</td>
++                      <td>{formatHours(day.worked_hours)}</td>
++                      <td>{day.work_mode}</td>
+                     </tr>
+                   ))}
+-                  {history.records.length === 0 && (
++                  {history.days.length === 0 && (
+                     <tr>
+-                      <td colSpan={5}>No attendance recorded for this month.</td>
++                      <td colSpan={7}>No attendance recorded for this month.</td>
+                     </tr>
+                   )}
+                 </tbody>
+diff --git a/frontend/src/pages/employee/MyPayslips.tsx b/frontend/src/pages/employee/MyPayslips.tsx
+new file mode 100644
+index 0000000..c4e2206
+--- /dev/null
++++ b/frontend/src/pages/employee/MyPayslips.tsx
+@@ -0,0 +1,90 @@
++import { useEffect, useState } from "react";
++import PayslipView from "../../components/PayslipView";
++import { getMyPayslips } from "../../services/PayrollApi";
++import type { Payslip } from "../../types/Payroll";
++import { formatMoney, formatMonth } from "../../utils/format";
++
++interface Props {
++  token: string;
++}
++
++export default function MyPayslips({ token }: Props) {
++  const [payslips, setPayslips] = useState<Payslip[] | null>(null);
++  const [selectedId, setSelectedId] = useState<number | null>(null);
++  const [message, setMessage] = useState("");
++
++  useEffect(() => {
++    let active = true;
++    getMyPayslips(token)
++      .then((data: Payslip[]) => {
++        if (!active) return;
++        setPayslips(data);
++        setSelectedId(data.length > 0 ? data[0].id : null);
++      })
++      .catch((error) => {
++        if (active) setMessage(error instanceof Error ? error.message : "Could not load payslips");
++      });
++    return () => {
++      active = false;
++    };
++  }, [token]);
++
++  const selected = payslips?.find((p) => p.id === selectedId) ?? null;
++
++  return (
++    <section className="content-section">
++      <div className="page-header">
++        <div>
++          <span className="breadcrumb">Workspace / My Payslips</span>
++          <h1>My Payslips</h1>
++          <p>Payslips appear here once HR has finalized the month's payroll.</p>
++        </div>
++      </div>
++
++      {message && <p className="error-message">{message}</p>}
++
++      {payslips && payslips.length === 0 && !message && (
++        <div className="employee-panel">
++          <p className="muted">No payslips available yet.</p>
++        </div>
++      )}
++
++      {payslips && payslips.length > 0 && (
++        <div className="employee-panel">
++          <div className="table-wrap">
++            <table>
++              <thead>
++                <tr>
++                  <th>MONTH</th>
++                  <th className="num">GROSS</th>
++                  <th className="num">DEDUCTIONS</th>
++                  <th className="num">NET PAY</th>
++                  <th />
++                </tr>
++              </thead>
++              <tbody>
++                {payslips.map((p) => (
++                  <tr key={p.id}>
++                    <td>{formatMonth(p.month)}</td>
++                    <td className="num">{formatMoney(p.gross_earnings)}</td>
++                    <td className="num">{formatMoney(p.total_deductions)}</td>
++                    <td className="num">
++                      <strong>{formatMoney(p.net_pay)}</strong>
++                    </td>
++                    <td>
++                      <button className="link-button" onClick={() => setSelectedId(p.id)}>
++                        View
++                      </button>
++                    </td>
++                  </tr>
++                ))}
++              </tbody>
++            </table>
++          </div>
++        </div>
++      )}
++
++      {selected && <PayslipView payslip={selected} />}
++    </section>
++  );
++}
+diff --git a/frontend/src/services/AttendanceApi.ts b/frontend/src/services/AttendanceApi.ts
+index 269db12..2247b31 100644
+--- a/frontend/src/services/AttendanceApi.ts
++++ b/frontend/src/services/AttendanceApi.ts
+@@ -1,23 +1,4 @@
+-const API = "/api";
+-
+-async function request(path: string, token: string, options: RequestInit = {}) {
+-  const response = await fetch(`${API}${path}`, {
+-    ...options,
+-    headers: {
+-      Authorization: `Bearer ${token}`,
+-      "Content-Type": "application/json",
+-      ...options.headers,
+-    },
+-  });
+-
+-  const data = await response.json();
+-
+-  if (!response.ok) {
+-    throw new Error(data.detail || "Request failed");
+-  }
+-
+-  return data;
+-}
++import { request } from "./http";
+ 
+ // Employee
+ export function getTodayAttendance(token: string) {
+diff --git a/frontend/src/services/PayrollApi.ts b/frontend/src/services/PayrollApi.ts
+new file mode 100644
+index 0000000..228f803
+--- /dev/null
++++ b/frontend/src/services/PayrollApi.ts
+@@ -0,0 +1,42 @@
++import { request } from "./http";
++import type { AdjustmentInput, StructureInput } from "../types/Payroll";
++
++const json = (body: unknown) => JSON.stringify(body);
++
++// Salary structures
++export const getStructures = (token: string) => request("/payroll/structures", token);
++
++export const saveStructure = (token: string, employeeId: number, body: StructureInput) =>
++  request(`/payroll/structures/${employeeId}`, token, { method: "PUT", body: json(body) });
++
++// Holidays
++export const getHolidays = (token: string, year: number) =>
++  request(`/payroll/holidays?year=${year}`, token);
++
++export const addHoliday = (token: string, holidayDate: string, name: string) =>
++  request("/payroll/holidays", token, {
++    method: "POST",
++    body: json({ holiday_date: holidayDate, name }),
++  });
++
++export const deleteHoliday = (token: string, id: number) =>
++  request(`/payroll/holidays/${id}`, token, { method: "DELETE" });
++
++// Payroll run
++export const runPayroll = (token: string, month: string) =>
++  request("/payroll/run", token, { method: "POST", body: json({ month }) });
++
++export const getPayslips = (token: string, month: string) =>
++  request(`/payroll/payslips?month=${month}`, token);
++
++export const adjustPayslip = (token: string, id: number, body: AdjustmentInput) =>
++  request(`/payroll/payslips/${id}`, token, { method: "PATCH", body: json(body) });
++
++export const finalizeMonth = (token: string, month: string) =>
++  request("/payroll/finalize", token, { method: "POST", body: json({ month }) });
++
++export const reopenMonth = (token: string, month: string) =>
++  request("/payroll/reopen", token, { method: "POST", body: json({ month }) });
++
++// Employee
++export const getMyPayslips = (token: string) => request("/payroll/me", token);
+diff --git a/frontend/src/services/http.ts b/frontend/src/services/http.ts
+new file mode 100644
+index 0000000..824ae64
+--- /dev/null
++++ b/frontend/src/services/http.ts
+@@ -0,0 +1,23 @@
++const API = "/api";
++
++export async function request(path: string, token: string, options: RequestInit = {}) {
++  const response = await fetch(`${API}${path}`, {
++    ...options,
++    headers: {
++      Authorization: `Bearer ${token}`,
++      "Content-Type": "application/json",
++      ...options.headers,
++    },
++  });
++
++  const data = await response.json();
++
++  if (!response.ok) {
++    const detail = data.detail;
++    throw new Error(
++      typeof detail === "string" ? detail : "Please check the values you entered",
++    );
++  }
++
++  return data;
++}
+diff --git a/frontend/src/types/Attendance.ts b/frontend/src/types/Attendance.ts
+index 98d82ae..9523f0c 100644
+--- a/frontend/src/types/Attendance.ts
++++ b/frontend/src/types/Attendance.ts
+@@ -1,11 +1,27 @@
+-export interface AttendanceRecord {
++export interface AttendanceSession {
+   id: number;
+-  employee_id: number;
+-  work_date: string;
+   check_in: string;
+   check_out: string | null;
+   work_mode: string;
+-  hours_worked: number | null;
++  hours: number | null;
++}
++
++export interface DaySummary {
++  work_date: string;
++  first_check_in: string | null;
++  last_check_out: string | null;
++  worked_hours: number;
++  break_minutes: number;
++  session_count: number;
++  work_mode?: string;
++  working_now?: boolean;
++  missed_checkout?: boolean;
++  sessions: AttendanceSession[];
++}
++
++export interface TodayResponse extends DaySummary {
++  date: string;
++  status: "not_started" | "working" | "checked_out";
+ }
+ 
+ export interface MyAttendanceResponse {
+@@ -16,7 +32,7 @@ export interface MyAttendanceResponse {
+     total_hours: number;
+     missed_checkouts: number;
+   };
+-  records: AttendanceRecord[];
++  days: DaySummary[];
+ }
+ 
+ export interface DailyRow {
+@@ -24,10 +40,13 @@ export interface DailyRow {
+   employee_code: string;
+   name: string;
+   status: "Present" | "Absent" | "On Leave";
+-  check_in: string | null;
+-  check_out: string | null;
++  first_check_in: string | null;
++  last_check_out: string | null;
++  worked_hours: number | null;
++  break_minutes: number | null;
++  session_count: number;
+   work_mode: string | null;
+-  hours_worked: number | null;
++  working_now: boolean;
+ }
+ 
+ export interface DailyResponse {
+@@ -43,6 +62,7 @@ export interface SummaryRow {
+   days_present: number;
+   wfh_days: number;
+   total_hours: number;
++  missed_checkouts: number;
+ }
+ 
+ export interface SummaryResponse {
+diff --git a/frontend/src/types/Payroll.ts b/frontend/src/types/Payroll.ts
+new file mode 100644
+index 0000000..a3a223b
+--- /dev/null
++++ b/frontend/src/types/Payroll.ts
+@@ -0,0 +1,100 @@
++export interface SalaryStructure {
++  basic: number;
++  hra: number;
++  special_allowance: number;
++  other_allowance: number;
++  gross: number;
++  pf_enabled: boolean;
++  pf_on_actual_wages: boolean;
++  tds_monthly_override: number | null;
++}
++
++export interface StructureRow {
++  employee_id: number;
++  employee_code: string;
++  name: string;
++  designation: string | null;
++  structure: SalaryStructure | null;
++}
++
++export interface Holiday {
++  id: number;
++  holiday_date: string;
++  name: string;
++}
++
++export interface Payslip {
++  id: number;
++  employee_id: number;
++  employee_code: string;
++  employee_name: string;
++  designation: string | null;
++  month: string;
++  status: "Draft" | "Finalized";
++  month_days: number;
++  working_days: number;
++  pre_joining_days: number;
++  days_present: number;
++  paid_leave_days: number;
++  lop_days: number;
++  paid_days: number;
++  missed_checkouts: number;
++  basic: number;
++  hra: number;
++  special_allowance: number;
++  other_allowance: number;
++  other_earnings: number;
++  gross_earnings: number;
++  pf_wages: number;
++  pf_employee: number;
++  esi_employee: number;
++  professional_tax: number;
++  tds: number;
++  other_deductions: number;
++  total_deductions: number;
++  net_pay: number;
++  pf_employer: number;
++  esi_employer: number;
++  lop_override: number | null;
++  remarks: string | null;
++}
++
++export interface PayrollTotals {
++  gross: number;
++  deductions: number;
++  net: number;
++  employer_cost: number;
++}
++
++export interface PayslipList {
++  month: string;
++  totals: PayrollTotals;
++  all_finalized: boolean;
++  payslips: Payslip[];
++}
++
++export interface RunResult {
++  month: string;
++  generated: number;
++  skipped_finalized: string[];
++  missing_structure: string[];
++  review_flags: { employee: string; missed_checkouts: number }[];
++  totals: PayrollTotals;
++}
++
++export interface StructureInput {
++  basic: number;
++  hra: number;
++  special_allowance: number;
++  other_allowance: number;
++  pf_enabled: boolean;
++  pf_on_actual_wages: boolean;
++  tds_monthly_override: number | null;
++}
++
++export interface AdjustmentInput {
++  lop_days_override: number | null;
++  other_earnings: number;
++  other_deductions: number;
++  remarks: string | null;
++}
+diff --git a/frontend/src/utils/format.ts b/frontend/src/utils/format.ts
+new file mode 100644
+index 0000000..69e2064
+--- /dev/null
++++ b/frontend/src/utils/format.ts
+@@ -0,0 +1,24 @@
++export function formatTime(value: string | null | undefined) {
++  if (!value) return "—";
++  return new Date(value).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
++}
++
++export function formatHours(hours: number | null | undefined) {
++  if (hours === null || hours === undefined) return "—";
++  const totalMinutes = Math.round(hours * 60);
++  return `${Math.floor(totalMinutes / 60)}h ${totalMinutes % 60}m`;
++}
++
++export function formatMinutes(minutes: number | null | undefined) {
++  if (minutes === null || minutes === undefined) return "—";
++  return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
++}
++
++export function formatMoney(value: number) {
++  return `₹${Math.round(value).toLocaleString("en-IN")}`;
++}
++
++export function formatMonth(month: string) {
++  const [year, mon] = month.split("-").map(Number);
++  return new Date(year, mon - 1, 1).toLocaleDateString([], { month: "long", year: "numeric" });
++}

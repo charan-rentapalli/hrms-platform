@@ -1,23 +1,4 @@
-const API = "/api";
-
-async function request(path: string, token: string, options: RequestInit = {}) {
-  const response = await fetch(`${API}${path}`, {
-    ...options,
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json",
-      ...options.headers,
-    },
-  });
-
-  const data = await response.json();
-
-  if (!response.ok) {
-    throw new Error(data.detail || "Request failed");
-  }
-
-  return data;
-}
+import { request } from "./http";
 
 // Employee
 export function getTodayAttendance(token: string) {

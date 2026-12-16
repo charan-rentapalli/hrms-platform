@@ -1,9 +1,7 @@
 import { useEffect, useState } from "react";
-import {
-  getDailyAttendance,
-  getMonthlySummary,
-} from "../../services/AttendanceApi";
+import { getDailyAttendance, getMonthlySummary } from "../../services/AttendanceApi";
 import type { DailyResponse, SummaryResponse } from "../../types/Attendance";
+import { formatHours, formatMinutes, formatTime } from "../../utils/format";
 
 interface Props {
   token: string;
@@ -16,14 +14,6 @@ function pad(value: number) {
 function todayString() {
   const now = new Date();
   return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
-}
-
-function formatTime(value: string | null) {
-  if (!value) return "—";
-  return new Date(value).toLocaleTimeString([], {
-    hour: "2-digit",
-    minute: "2-digit",
-  });
 }
 
 export default function AttendanceOverview({ token }: Props) {
@@ -65,7 +55,7 @@ export default function AttendanceOverview({ token }: Props) {
         </div>
       </div>
 
-      <div className="actions">
+      <div className="tab-row">
         <button
           className={tab === "daily" ? "primary-button" : "secondary-button"}
           onClick={() => setTab("daily")}
@@ -96,23 +86,25 @@ export default function AttendanceOverview({ token }: Props) {
       {message && <p className="error-message">{message}</p>}
 
       {tab === "daily" && daily && (
-        <>
-          <p>
+        <div className="employee-panel">
+          <p className="muted">
             Present: <strong>{daily.totals.present}</strong> · On leave:{" "}
             <strong>{daily.totals.on_leave}</strong> · Absent:{" "}
             <strong>{daily.totals.absent}</strong>
           </p>
-          <div className="employee-table">
+          <div className="table-wrap">
             <table>
               <thead>
                 <tr>
-                  <th>Employee ID</th>
-                  <th>Name</th>
-                  <th>Status</th>
-                  <th>Check in</th>
-                  <th>Check out</th>
-                  <th>Mode</th>
-                  <th>Hours</th>
+                  <th>EMPLOYEE ID</th>
+                  <th>NAME</th>
+                  <th>STATUS</th>
+                  <th>FIRST IN</th>
+                  <th>LAST OUT</th>
+                  <th>SESSIONS</th>
+                  <th>BREAKS</th>
+                  <th>WORKED</th>
+                  <th>MODE</th>
                 </tr>
               </thead>
               <tbody>
@@ -120,53 +112,75 @@ export default function AttendanceOverview({ token }: Props) {
                   <tr key={row.employee_id}>
                     <td>{row.employee_code}</td>
                     <td>{row.name}</td>
-                    <td>{row.status}</td>
-                    <td>{formatTime(row.check_in)}</td>
-                    <td>{formatTime(row.check_out)}</td>
+                    <td>
+                      {row.working_now ? (
+                        <span className="pill pill-green">Working now</span>
+                      ) : (
+                        <span
+                          className={
+                            row.status === "Present"
+                              ? "pill pill-blue"
+                              : row.status === "On Leave"
+                                ? "pill pill-orange"
+                                : "pill pill-red"
+                          }
+                        >
+                          {row.status}
+                        </span>
+                      )}
+                    </td>
+                    <td>{formatTime(row.first_check_in)}</td>
+                    <td>{formatTime(row.last_check_out)}</td>
+                    <td>{row.session_count || "—"}</td>
+                    <td>{formatMinutes(row.break_minutes)}</td>
+                    <td>{formatHours(row.worked_hours)}</td>
                     <td>{row.work_mode ?? "—"}</td>
-                    <td>{row.hours_worked ?? "—"}</td>
                   </tr>
                 ))}
                 {daily.rows.length === 0 && (
                   <tr>
-                    <td colSpan={7}>No active employees found.</td>
+                    <td colSpan={9}>No active employees found.</td>
                   </tr>
                 )}
               </tbody>
             </table>
           </div>
-        </>
+        </div>
       )}
 
       {tab === "monthly" && summary && (
-        <div className="employee-table">
-          <table>
-            <thead>
-              <tr>
-                <th>Employee ID</th>
-                <th>Name</th>
-                <th>Days present</th>
-                <th>WFH days</th>
-                <th>Total hours</th>
-              </tr>
-            </thead>
-            <tbody>
-              {summary.rows.map((row) => (
-                <tr key={row.employee_id}>
-                  <td>{row.employee_code}</td>
-                  <td>{row.name}</td>
-                  <td>{row.days_present}</td>
-                  <td>{row.wfh_days}</td>
-                  <td>{row.total_hours}</td>
-                </tr>
-              ))}
-              {summary.rows.length === 0 && (
+        <div className="employee-panel">
+          <div className="table-wrap">
+            <table>
+              <thead>
                 <tr>
-                  <td colSpan={5}>No active employees found.</td>
+                  <th>EMPLOYEE ID</th>
+                  <th>NAME</th>
+                  <th>DAYS PRESENT</th>
+                  <th>WFH DAYS</th>
+                  <th>TOTAL WORKED</th>
+                  <th>MISSED CHECK-OUTS</th>
                 </tr>
-              )}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {summary.rows.map((row) => (
+                  <tr key={row.employee_id}>
+                    <td>{row.employee_code}</td>
+                    <td>{row.name}</td>
+                    <td>{row.days_present}</td>
+                    <td>{row.wfh_days}</td>
+                    <td>{formatHours(row.total_hours)}</td>
+                    <td>{row.missed_checkouts || "—"}</td>
+                  </tr>
+                ))}
+                {summary.rows.length === 0 && (
+                  <tr>
+                    <td colSpan={6}>No active employees found.</td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
     </section>

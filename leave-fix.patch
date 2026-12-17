@@ -1,0 +1,1683 @@
+diff --git a/backend/app/leave_extras.py b/backend/app/leave_extras.py
+new file mode 100644
+index 0000000..1c26271
+--- /dev/null
++++ b/backend/app/leave_extras.py
+@@ -0,0 +1,214 @@
++"""
++Leave module helpers: default leave types, enriched leave responses (names instead
++of bare IDs), overlap checks, and HR's "reports to" (reporting line) management.
++"""
++from datetime import date
++
++from fastapi import APIRouter, Depends, HTTPException
++from pydantic import BaseModel
++from sqlalchemy.orm import Session
++
++from app import models
++from app.attendance import require_admin
++from app.auth import get_current_user
++from app.database import SessionLocal, get_db
++
++router = APIRouter(tags=["Leave"])
++
++# name, code, yearly allowance, paid, carry forward, max carry forward
++DEFAULT_LEAVE_TYPES = [
++    ("Casual Leave", "CL", 12, True, False, 0),
++    ("Sick Leave", "SL", 12, True, False, 0),
++    ("Earned Leave", "EL", 15, True, True, 30),
++    ("Loss of Pay", "LOP", 0, False, False, 0),
++]
++
++
++def seed_default_leave_types() -> None:
++    """Create starter leave types the first time, so employees have something to apply for.
++    Only runs while there are no leave types at all, so HR's own setup is never overwritten."""
++    db = SessionLocal()
++    try:
++        if db.query(models.LeaveType).count() > 0:
++            return
++        for name, code, allowance, paid, carry, max_carry in DEFAULT_LEAVE_TYPES:
++            db.add(
++                models.LeaveType(
++                    name=name,
++                    code=code,
++                    annual_allowance=allowance,
++                    is_paid=paid,
++                    carry_forward=carry,
++                    max_carry_forward=max_carry,
++                    requires_document=False,
++                    is_active=True,
++                )
++            )
++        db.commit()
++    finally:
++        db.close()
++
++
++def enrich_leave_applications(db: Session, applications: list[models.LeaveApplication]) -> list[dict]:
++    """Attach employee, leave type and reviewer names to leave applications."""
++    if not applications:
++        return []
++
++    employee_ids = {a.employee_id for a in applications}
++    type_ids = {a.leave_type_id for a in applications}
++    reviewer_ids = {a.assigned_team_lead_id for a in applications if a.assigned_team_lead_id}
++
++    employees = {e.id: e for e in db.query(models.Employee).filter(models.Employee.id.in_(employee_ids))}
++    types = {t.id: t for t in db.query(models.LeaveType).filter(models.LeaveType.id.in_(type_ids))}
++    reviewers = (
++        {u.id: u.name for u in db.query(models.User).filter(models.User.id.in_(reviewer_ids))}
++        if reviewer_ids
++        else {}
++    )
++
++    result = []
++    for a in applications:
++        emp = employees.get(a.employee_id)
++        leave_type = types.get(a.leave_type_id)
++        result.append(
++            {
++                "id": a.id,
++                "employee_id": a.employee_id,
++                "leave_type_id": a.leave_type_id,
++                "start_date": a.start_date,
++                "end_date": a.end_date,
++                "reason": a.reason,
++                "team_lead_status": a.team_lead_status,
++                "team_lead_remarks": a.team_lead_remarks,
++                "hr_status": a.hr_status,
++                "hr_remarks": a.hr_remarks,
++                "status": a.status,
++                "applied_at": a.applied_at,
++                "employee_name": f"{emp.first_name} {emp.last_name}" if emp else None,
++                "employee_code": emp.employee_id if emp else None,
++                "leave_type_name": leave_type.name if leave_type else None,
++                "leave_type_code": leave_type.code if leave_type else None,
++                "is_paid": bool(leave_type.is_paid) if leave_type else None,
++                "days": (a.end_date - a.start_date).days + 1,
++                "reviewer_name": reviewers.get(a.assigned_team_lead_id),
++            }
++        )
++    return result
++
++
++def find_overlapping_leave(
++    db: Session, employee_id: int, start: date, end: date
++) -> models.LeaveApplication | None:
++    """An existing pending or approved application that overlaps these dates."""
++    return (
++        db.query(models.LeaveApplication)
++        .filter(
++            models.LeaveApplication.employee_id == employee_id,
++            models.LeaveApplication.status.in_(["Pending", "Approved"]),
++            models.LeaveApplication.start_date <= end,
++            models.LeaveApplication.end_date >= start,
++        )
++        .first()
++    )
++
++
++# ---------------- Employee: who reviews my leave? ----------------
++
++@router.get("/leave-applications/flow")
++def leave_flow(
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(get_current_user),
++):
++    employee = db.query(models.Employee).filter(models.Employee.user_id == current_user.id).first()
++    reviewer = None
++    if employee and employee.team_lead_user_id:
++        user = db.query(models.User).filter(models.User.id == employee.team_lead_user_id).first()
++        reviewer = user.name if user else None
++    return {"reports_to": reviewer}
++
++
++# ---------------- HR: reporting lines ----------------
++
++class ReportingLineUpdate(BaseModel):
++    team_lead_user_id: int | None = None
++
++
++@router.get("/reporting-lines")
++def list_reporting_lines(
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(require_admin),
++):
++    employees = (
++        db.query(models.Employee)
++        .filter(models.Employee.status == "Active")
++        .order_by(models.Employee.employee_id)
++        .all()
++    )
++    users = {u.id: u for u in db.query(models.User).all()}
++
++    def manager_ok(emp: models.Employee) -> bool:
++        user = users.get(emp.user_id) if emp.user_id else None
++        return bool(user and user.role.lower() == "employee")
++
++    return {
++        "managers": [
++            {"user_id": e.user_id, "name": f"{e.first_name} {e.last_name}", "designation": e.designation}
++            for e in employees
++            if manager_ok(e)
++        ],
++        "employees": [
++            {
++                "employee_id": e.id,
++                "employee_code": e.employee_id,
++                "name": f"{e.first_name} {e.last_name}",
++                "designation": e.designation,
++                "has_account": e.user_id is not None,
++                "team_lead_user_id": e.team_lead_user_id,
++            }
++            for e in employees
++        ],
++    }
++
++
++@router.put("/reporting-lines/{employee_id}")
++def set_reporting_line(
++    employee_id: int,
++    body: ReportingLineUpdate,
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(require_admin),
++):
++    """Set (or clear, with null) who an employee reports to."""
++    employee = db.query(models.Employee).filter(models.Employee.id == employee_id).first()
++    if not employee:
++        raise HTTPException(status_code=404, detail="Employee not found")
++
++    new_lead = body.team_lead_user_id
++    if new_lead is not None:
++        manager_user = db.query(models.User).filter(models.User.id == new_lead).first()
++        manager_emp = db.query(models.Employee).filter(models.Employee.user_id == new_lead).first()
++        if not manager_user or manager_user.role.lower() != "employee" or not manager_emp:
++            raise HTTPException(
++                status_code=404,
++                detail="The reporting person must be an employee with a linked login account",
++            )
++        if manager_emp.id == employee.id:
++            raise HTTPException(status_code=400, detail="An employee cannot report to themselves")
++
++    employee.team_lead_user_id = new_lead
++
++    # Leave requests still waiting for the reporting person's review follow the new assignment
++    pending = db.query(models.LeaveApplication).filter(
++        models.LeaveApplication.employee_id == employee.id,
++        models.LeaveApplication.team_lead_status == "Pending",
++        models.LeaveApplication.hr_status == "Pending",
++    )
++    moved = 0
++    for application in pending:
++        application.assigned_team_lead_id = new_lead
++        moved += 1
++
++    db.commit()
++    return {
++        "message": "Reporting person updated" if new_lead else "Reporting person removed",
++        "pending_requests_moved": moved,
++    }
+diff --git a/backend/app/main.py b/backend/app/main.py
+index 093073d..69a50c8 100644
+--- a/backend/app/main.py
++++ b/backend/app/main.py
+@@ -15,6 +15,12 @@ from app.payroll import router as payroll_router
+ from app.engage import router as engage_router
+ from app.hiring import router as hiring_router
+ from app.directory import router as directory_router
++from app.leave_extras import (
++    router as leave_extras_router,
++    enrich_leave_applications,
++    find_overlapping_leave,
++    seed_default_leave_types,
++)
+ from app.auth import (
+     create_access_token,
+     get_current_user,
+@@ -24,6 +30,7 @@ from app.auth import (
+ 
+ # Create database tables
+ Base.metadata.create_all(bind=engine)
++seed_default_leave_types()
+ 
+ app = FastAPI(title="HRMS API")
+ app.include_router(attendance_router)
+@@ -31,6 +38,7 @@ app.include_router(payroll_router)
+ app.include_router(engage_router)
+ app.include_router(hiring_router)
+ app.include_router(directory_router)
++app.include_router(leave_extras_router)
+ def require_admin(
+     current_user: models.User = Depends(get_current_user),
+ ):
+@@ -519,6 +527,18 @@ def apply_for_leave(
+             detail="Active leave type not found"
+         )
+ 
++    overlap = find_overlapping_leave(
++        db, employee.id, application.start_date, application.end_date
++    )
++    if overlap:
++        raise HTTPException(
++            status_code=409,
++            detail=(
++                "You already have a leave request for these dates "
++                f"({overlap.start_date} to {overlap.end_date}, {overlap.status})"
++            ),
++        )
++
+     new_application = models.LeaveApplication(
+         employee_id=employee.id,
+         leave_type_id=application.leave_type_id,
+@@ -532,7 +552,7 @@ def apply_for_leave(
+     db.commit()
+     db.refresh(new_application)
+ 
+-    return new_application
++    return enrich_leave_applications(db, [new_application])[0]
+ 
+ @app.get(
+     "/leave-applications/me",
+@@ -558,12 +578,14 @@ def get_my_leave_applications(
+             detail="No employee record linked to this account"
+         )
+ 
+-    return db.query(models.LeaveApplication).filter(
++    rows = db.query(models.LeaveApplication).filter(
+         models.LeaveApplication.employee_id == employee.id
+     ).order_by(
+         models.LeaveApplication.applied_at.desc()
+     ).all()
+ 
++    return enrich_leave_applications(db, rows)
++
+ # ---------------- TEAM LEAD LEAVE REVIEW ----------------
+ 
+ @app.put("/leave-applications/{application_id}/team-lead-review")
+@@ -689,10 +711,12 @@ def get_leave_review_queue(
+             models.LeaveApplication.assigned_team_lead_id == current_user.id
+         )
+ 
+-    return query.order_by(
++    rows = query.order_by(
+         models.LeaveApplication.applied_at.desc()
+     ).all()
+ 
++    return enrich_leave_applications(db, rows)
++
+ # ---------------- TEAM LEAD ASSIGNMENT ----------------
+ 
+ @app.put("/employees/{employee_id}/assign-team-lead")
+diff --git a/backend/app/schemas.py b/backend/app/schemas.py
+index 16ca14b..aae98c4 100644
+--- a/backend/app/schemas.py
++++ b/backend/app/schemas.py
+@@ -147,6 +147,13 @@ class LeaveApplicationResponse(BaseModel):
+     hr_remarks: str | None
+     status: str
+     applied_at: datetime
++    employee_name: str | None = None
++    employee_code: str | None = None
++    leave_type_name: str | None = None
++    leave_type_code: str | None = None
++    is_paid: bool | None = None
++    days: int | None = None
++    reviewer_name: str | None = None
+ 
+ class LeaveTypeUpdate(BaseModel):
+     name: str | None = None
+diff --git a/frontend/src/App.css b/frontend/src/App.css
+index 57a9aaa..9b2559d 100644
+--- a/frontend/src/App.css
++++ b/frontend/src/App.css
+@@ -344,3 +344,16 @@ td { padding: 15px 10px; font-size: 11px; color: #656b7e; border-bottom: 1px sol
+ .job-detail h3 { font-size: 12px; margin: 12px 0 4px; color: #30354a; }
+ .job-detail p { margin: 0; white-space: pre-wrap; }
+ .employee-form textarea, .employee-form select { border: 1px solid #e5e5ed; border-radius: 7px; padding: 10px 11px; font: inherit; font-size: 12px; box-sizing: border-box; width: 100%; }
++
++/* ---- Leave ---- */
++.plain-form { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; max-width: 640px; }
++.plain-form label { display: flex; flex-direction: column; gap: 6px; font-size: 11px; font-weight: 600; color: #555a70; }
++.plain-form input, .plain-form select, .plain-form textarea { border: 1px solid #e5e5ed; border-radius: 7px; padding: 10px 11px; font: inherit; font-size: 12px; background: white; box-sizing: border-box; width: 100%; }
++.plain-form .full { grid-column: 1 / -1; }
++.flow-note { background: #f4f2ff; color: #4c40b8; border-radius: 8px; padding: 12px 14px; font-size: 12px; margin: 0 0 18px; max-width: 640px; }
++.leave-card { display: flex; flex-direction: column; gap: 10px; }
++.leave-card .meta { font-size: 12px; color: #70758a; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
++.leave-card .decision-line { font-size: 12px; color: #3d4256; }
++.leave-card textarea { border: 1px solid #e5e5ed; border-radius: 7px; padding: 10px 11px; font: inherit; font-size: 12px; width: 100%; box-sizing: border-box; min-height: 56px; }
++.reject-button { background: #fff0f0; color: #bd4242; border: 1px solid #f3d0d0; border-radius: 7px; padding: 10px 16px; font-size: 12px; font-weight: 600; cursor: pointer; }
++@media (max-width: 700px) { .plain-form { grid-template-columns: 1fr; } }
+diff --git a/frontend/src/App.tsx b/frontend/src/App.tsx
+index 772cb0b..59b3ad5 100644
+--- a/frontend/src/App.tsx
++++ b/frontend/src/App.tsx
+@@ -12,6 +12,8 @@ import Engage from "./pages/shared/Engage";
+ import Jobs from "./pages/employee/Jobs";
+ import Directory from "./pages/employee/Directory";
+ import Hiring from "./pages/admin/Hiring";
++import LeaveTypes from "./pages/admin/LeaveTypes";
++import ReportingLines from "./pages/admin/ReportingLines";
+ import { getLeaveReviewQueue } from "./services/LeaveApi";
+ 
+ type AuthUser = {
+@@ -765,6 +767,18 @@ if (currentUser.role.toLowerCase() !== "admin") {
+ >
+   ▧ <span>Leave Approvals</span>
+ </div>
++        <div
++          className={`nav-item ${activePage === "leave-types" ? "selected" : ""}`}
++          onClick={() => setActivePage("leave-types")}
++        >
++          ☷ <span>Leave Types</span>
++        </div>
++        <div
++          className={`nav-item ${activePage === "reporting-lines" ? "selected" : ""}`}
++          onClick={() => setActivePage("reporting-lines")}
++        >
++          ⇅ <span>Reporting Lines</span>
++        </div>
+         <div
+           className={`nav-item ${activePage === "payroll" ? "selected" : ""}`}
+           onClick={() => setActivePage("payroll")}
+@@ -819,6 +833,10 @@ if (currentUser.role.toLowerCase() !== "admin") {
+   <Engage token={token!} />
+ ) : activePage === "hiring" ? (
+   <Hiring token={token!} />
++) : activePage === "leave-types" ? (
++  <LeaveTypes token={token!} />
++) : activePage === "reporting-lines" ? (
++  <ReportingLines token={token!} />
+ ) : activePage === "leave-approvals" ? (
+   <LeaveApprovals token={token!} />
+ ) : activePage === "departments" ? (
+diff --git a/frontend/src/components/StatusPill.tsx b/frontend/src/components/StatusPill.tsx
+index ef01e41..8922f16 100644
+--- a/frontend/src/components/StatusPill.tsx
++++ b/frontend/src/components/StatusPill.tsx
+@@ -9,6 +9,8 @@ const COLORS: Record<string, string> = {
+   Closed: "pill-grey",
+   Applied: "pill-blue",
+   Referral: "pill-orange",
++  Pending: "pill-orange",
++  Approved: "pill-green",
+ };
+ 
+ export default function StatusPill({ value }: { value: string }) {
+diff --git a/frontend/src/pages/admin/LeaveApprovals.tsx b/frontend/src/pages/admin/LeaveApprovals.tsx
+index e72d166..55eecb7 100644
+--- a/frontend/src/pages/admin/LeaveApprovals.tsx
++++ b/frontend/src/pages/admin/LeaveApprovals.tsx
+@@ -1,5 +1,5 @@
+-
+ import { useEffect, useState } from "react";
++import StatusPill from "../../components/StatusPill";
+ import { getLeaveReviewQueue, reviewAsHR } from "../../services/LeaveApi";
+ import type { LeaveApplication } from "../../types/Leave";
+ 
+@@ -8,91 +8,135 @@ interface Props {
+ }
+ 
+ export default function LeaveApprovals({ token }: Props) {
+-  const [applications, setApplications] = useState<LeaveApplication[]>([]);
++  const [applications, setApplications] = useState<LeaveApplication[] | null>(null);
++  const [filter, setFilter] = useState<"pending" | "all">("pending");
+   const [remarks, setRemarks] = useState<Record<number, string>>({});
+-  const [loadingId, setLoadingId] = useState<number | null>(null);
+-  const [message, setMessage] = useState("Loading applications...");
+-
+-  async function loadApplications() {
+-    try {
+-      const data = await getLeaveReviewQueue(token);
+-      setApplications(data);
+-      setMessage(data.length ? "" : "No leave applications found.");
+-    } catch (error) {
+-      setMessage(error instanceof Error ? error.message : "Could not load applications.");
+-    }
+-  }
++  const [busyId, setBusyId] = useState<number | null>(null);
++  const [message, setMessage] = useState("");
++  const [notice, setNotice] = useState("");
++  const [reloadKey, setReloadKey] = useState(0);
+ 
+   useEffect(() => {
+-    loadApplications();
+-  }, [token]);
+-
+-  async function handleReview(id: number, decision: "Approve" | "Reject") {
+-    try {
+-      setLoadingId(id);
+-      setMessage("");
+-
+-      const result = await reviewAsHR(token, id, {
+-        decision,
+-        remarks: remarks[id] || "",
++    let active = true;
++    getLeaveReviewQueue(token)
++      .then((data) => active && setApplications(data))
++      .catch((error) => {
++        if (active) setMessage(error instanceof Error ? error.message : "Could not load requests");
+       });
++    return () => {
++      active = false;
++    };
++  }, [token, reloadKey]);
+ 
+-      setMessage(result.message || "HR decision submitted.");
+-      await loadApplications();
++  async function review(id: number, decision: "Approve" | "Reject") {
++    setBusyId(id);
++    setMessage("");
++    setNotice("");
++    try {
++      const result = await reviewAsHR(token, id, { decision, remarks: remarks[id] || "" });
++      setNotice(result.message || "Decision saved.");
++      setReloadKey((key) => key + 1);
+     } catch (error) {
+-      setMessage(error instanceof Error ? error.message : "Review failed.");
++      setMessage(error instanceof Error ? error.message : "Review failed");
+     } finally {
+-      setLoadingId(null);
++      setBusyId(null);
+     }
+   }
+ 
++  const visible = (applications ?? []).filter((a) => filter === "all" || a.hr_status === "Pending");
++  const pendingCount = (applications ?? []).filter((a) => a.hr_status === "Pending").length;
++
+   return (
+-    <div>
+-      <h2>HR Leave Approvals</h2>
++    <section className="content-section">
++      <div className="page-header">
++        <div>
++          <span className="breadcrumb">Workspace / Leave</span>
++          <h1>Leave Approvals</h1>
++          <p>You make the final decision. The reporting person's recommendation is shown for each request.</p>
++        </div>
++      </div>
+ 
+-      {message && <p>{message}</p>}
++      <div className="tab-row">
++        <button className={filter === "pending" ? "primary-button" : "secondary-button"} onClick={() => setFilter("pending")}>
++          Needs decision ({pendingCount})
++        </button>
++        <button className={filter === "all" ? "primary-button" : "secondary-button"} onClick={() => setFilter("all")}>
++          All requests
++        </button>
++      </div>
+ 
+-      {applications.map((application) => (
+-        <div key={application.id} className="leave-review-card">
+-          <h3>Application #{application.id}</h3>
+-          <p>Employee ID: {application.employee_id}</p>
+-          <p>Leave Type ID: {application.leave_type_id}</p>
+-          <p>From: {application.start_date}</p>
+-          <p>To: {application.end_date}</p>
+-          <p>Reason: {application.reason}</p>
+-          <p>Team Lead Decision: {application.team_lead_status}</p>
+-          <p>HR Status: {application.hr_status}</p>
++      {message && <p className="error-message">{message}</p>}
++      {notice && <p className="notice">{notice}</p>}
+ 
+-          {application.hr_status === "Pending" && (
+-            <>
+-              <textarea
+-                placeholder="Enter HR remarks (optional)"
+-                value={remarks[application.id] || ""}
+-                onChange={(e) =>
+-                  setRemarks((current) => ({
+-                    ...current,
+-                    [application.id]: e.target.value,
+-                  }))
+-                }
+-              />
++      <div className="feed">
++        {applications && visible.length === 0 && (
++          <div className="employee-panel">
++            <p className="muted">
++              {filter === "pending" ? "No requests are waiting for a decision." : "No leave requests yet."}
++            </p>
++          </div>
++        )}
+ 
+-              <button
+-                disabled={loadingId !== null}
+-                onClick={() => handleReview(application.id, "Approve")}
+-              >
+-                {loadingId === application.id ? "Processing..." : "Final Approve"}
+-              </button>
++        {visible.map((a) => (
++          <div key={a.id} className="employee-panel leave-card">
++            <div className="panel-heading">
++              <div>
++                <h2>{a.employee_name}</h2>
++                <p>{a.employee_code}</p>
++              </div>
++              <StatusPill value={a.status} />
++            </div>
+ 
+-              <button
+-                disabled={loadingId !== null}
+-                onClick={() => handleReview(application.id, "Reject")}
+-              >
+-                Final Reject
+-              </button>
+-            </>
+-          )}
+-        </div>
+-      ))}
+-    </div>
++            <div className="meta">
++              <strong>{a.leave_type_name}</strong>
++              <span>
++                {a.start_date}
++                {a.end_date !== a.start_date && <> → {a.end_date}</>} · {a.days} day
++                {a.days === 1 ? "" : "s"}
++              </span>
++              <span className={`pill ${a.is_paid ? "pill-green" : "pill-grey"}`}>
++                {a.is_paid ? "Paid" : "Unpaid"}
++              </span>
++            </div>
++
++            <p style={{ margin: 0, fontSize: 13 }}>{a.reason}</p>
++
++            <div className="decision-line">
++              {a.reviewer_name ? (
++                <>
++                  Reporting person <strong>{a.reviewer_name}</strong>: <StatusPill value={a.team_lead_status} />
++                  {a.team_lead_remarks && <> · “{a.team_lead_remarks}”</>}
++                </>
++              ) : (
++                <span className="muted">No reporting person assigned.</span>
++              )}
++            </div>
++
++            {a.hr_status === "Pending" ? (
++              <>
++                <textarea
++                  placeholder="Remarks (optional)"
++                  value={remarks[a.id] || ""}
++                  onChange={(e) => setRemarks((current) => ({ ...current, [a.id]: e.target.value }))}
++                />
++                <div className="tab-row" style={{ margin: 0 }}>
++                  <button className="primary-button" disabled={busyId !== null} onClick={() => review(a.id, "Approve")}>
++                    Approve
++                  </button>
++                  <button className="reject-button" disabled={busyId !== null} onClick={() => review(a.id, "Reject")}>
++                    Reject
++                  </button>
++                </div>
++              </>
++            ) : (
++              <div className="decision-line">
++                HR decision: <StatusPill value={a.hr_status} />
++                {a.hr_remarks && <> · “{a.hr_remarks}”</>}
++              </div>
++            )}
++          </div>
++        ))}
++      </div>
++    </section>
+   );
+ }
+diff --git a/frontend/src/pages/admin/LeaveTypes.tsx b/frontend/src/pages/admin/LeaveTypes.tsx
+new file mode 100644
+index 0000000..58c7d06
+--- /dev/null
++++ b/frontend/src/pages/admin/LeaveTypes.tsx
+@@ -0,0 +1,276 @@
++import { useEffect, useState } from "react";
++import StatusPill from "../../components/StatusPill";
++import { createLeaveType, getLeaveTypes, updateLeaveType } from "../../services/LeaveApi";
++import type { LeaveType } from "../../types/Leave";
++
++interface Props {
++  token: string;
++}
++
++interface FormState {
++  name: string;
++  code: string;
++  annual_allowance: string;
++  is_paid: boolean;
++  carry_forward: boolean;
++  max_carry_forward: string;
++  requires_document: boolean;
++  is_active: boolean;
++}
++
++const EMPTY: FormState = {
++  name: "",
++  code: "",
++  annual_allowance: "0",
++  is_paid: true,
++  carry_forward: false,
++  max_carry_forward: "0",
++  requires_document: false,
++  is_active: true,
++};
++
++export default function LeaveTypes({ token }: Props) {
++  const [types, setTypes] = useState<LeaveType[]>([]);
++  const [editing, setEditing] = useState<LeaveType | "new" | null>(null);
++  const [form, setForm] = useState<FormState>(EMPTY);
++  const [message, setMessage] = useState("");
++  const [formError, setFormError] = useState("");
++  const [reloadKey, setReloadKey] = useState(0);
++
++  useEffect(() => {
++    let active = true;
++    getLeaveTypes(token)
++      .then((data) => active && setTypes(data))
++      .catch((error) => {
++        if (active) setMessage(error instanceof Error ? error.message : "Could not load leave types");
++      });
++    return () => {
++      active = false;
++    };
++  }, [token, reloadKey]);
++
++  function openEditor(target: LeaveType | "new") {
++    setEditing(target);
++    setFormError("");
++    setForm(
++      target === "new"
++        ? EMPTY
++        : {
++            name: target.name,
++            code: target.code,
++            annual_allowance: String(target.annual_allowance),
++            is_paid: target.is_paid,
++            carry_forward: target.carry_forward,
++            max_carry_forward: String(target.max_carry_forward),
++            requires_document: target.requires_document,
++            is_active: target.is_active,
++          },
++    );
++  }
++
++  async function save() {
++    if (!editing) return;
++    const common = {
++      name: form.name.trim(),
++      annual_allowance: Math.max(0, Number(form.annual_allowance) || 0),
++      is_paid: form.is_paid,
++      carry_forward: form.carry_forward,
++      max_carry_forward: form.carry_forward ? Math.max(0, Number(form.max_carry_forward) || 0) : 0,
++      requires_document: form.requires_document,
++    };
++    try {
++      if (editing === "new") {
++        await createLeaveType(token, { ...common, code: form.code.trim() });
++      } else {
++        await updateLeaveType(token, editing.id, { ...common, is_active: form.is_active });
++      }
++      setEditing(null);
++      setReloadKey((key) => key + 1);
++    } catch (error) {
++      setFormError(error instanceof Error ? error.message : "Could not save");
++    }
++  }
++
++  async function toggleActive(type: LeaveType) {
++    try {
++      await updateLeaveType(token, type.id, { is_active: !type.is_active });
++      setReloadKey((key) => key + 1);
++    } catch (error) {
++      setMessage(error instanceof Error ? error.message : "Could not update");
++    }
++  }
++
++  return (
++    <section className="content-section">
++      <div className="page-header">
++        <div>
++          <span className="breadcrumb">Workspace / Leave</span>
++          <h1>Leave Types</h1>
++          <p>Choose which leave types employees can apply for.</p>
++        </div>
++        <button className="primary-button" onClick={() => openEditor("new")}>
++          + Add leave type
++        </button>
++      </div>
++
++      <div className="flow-note" style={{ maxWidth: "none" }}>
++        Paid types are not deducted from salary. Unpaid types (like Loss of Pay) reduce the month's pay
++        in payroll. Yearly days are shown for reference; balances are not enforced yet.
++      </div>
++
++      {message && <p className="error-message">{message}</p>}
++
++      <div className="employee-panel">
++        <div className="table-wrap">
++          <table>
++            <thead>
++              <tr>
++                <th>LEAVE TYPE</th>
++                <th>CODE</th>
++                <th className="num">DAYS / YEAR</th>
++                <th>PAY</th>
++                <th>CARRY FORWARD</th>
++                <th>STATUS</th>
++                <th />
++              </tr>
++            </thead>
++            <tbody>
++              {types.map((type) => (
++                <tr key={type.id}>
++                  <td>
++                    <strong>{type.name}</strong>
++                    {type.requires_document && (
++                      <>
++                        <br />
++                        <small>Document required</small>
++                      </>
++                    )}
++                  </td>
++                  <td>{type.code}</td>
++                  <td className="num">{type.annual_allowance}</td>
++                  <td>{type.is_paid ? "Paid" : "Unpaid"}</td>
++                  <td>{type.carry_forward ? `Up to ${type.max_carry_forward} days` : "No"}</td>
++                  <td>
++                    <StatusPill value={type.is_active ? "Open" : "Closed"} />
++                    <small style={{ marginLeft: 6 }}>{type.is_active ? "Active" : "Hidden"}</small>
++                  </td>
++                  <td>
++                    <button className="link-button" onClick={() => openEditor(type)}>Edit</button>{" "}
++                    <button className="link-button" onClick={() => toggleActive(type)}>
++                      {type.is_active ? "Deactivate" : "Activate"}
++                    </button>
++                  </td>
++                </tr>
++              ))}
++              {types.length === 0 && (
++                <tr>
++                  <td colSpan={7}>No leave types yet. Click “Add leave type”.</td>
++                </tr>
++              )}
++            </tbody>
++          </table>
++        </div>
++      </div>
++
++      {editing && (
++        <div className="modal-backdrop">
++          <div className="employee-form">
++            <div className="form-heading">
++              <div>
++                <h2>{editing === "new" ? "Add leave type" : "Edit leave type"}</h2>
++                <p>Employees only see active leave types.</p>
++              </div>
++              <button className="close-button" onClick={() => setEditing(null)}>×</button>
++            </div>
++
++            {formError && <p className="error-message">{formError}</p>}
++
++            <div className="form-grid">
++              <label>
++                Name
++                <input value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
++              </label>
++              <label>
++                Code
++                <input
++                  value={form.code}
++                  disabled={editing !== "new"}
++                  placeholder="e.g. CL"
++                  maxLength={20}
++                  onChange={(e) => setForm({ ...form, code: e.target.value })}
++                />
++              </label>
++              <label>
++                Days per year
++                <input
++                  type="number"
++                  min={0}
++                  value={form.annual_allowance}
++                  onChange={(e) => setForm({ ...form, annual_allowance: e.target.value })}
++                />
++              </label>
++              <label>
++                Pay
++                <select
++                  value={form.is_paid ? "paid" : "unpaid"}
++                  onChange={(e) => setForm({ ...form, is_paid: e.target.value === "paid" })}
++                >
++                  <option value="paid">Paid</option>
++                  <option value="unpaid">Unpaid (salary deducted)</option>
++                </select>
++              </label>
++              <label className="check-row">
++                <input
++                  type="checkbox"
++                  checked={form.carry_forward}
++                  onChange={(e) => setForm({ ...form, carry_forward: e.target.checked })}
++                />
++                Carry forward unused days
++              </label>
++              {form.carry_forward && (
++                <label>
++                  Max days carried
++                  <input
++                    type="number"
++                    min={0}
++                    value={form.max_carry_forward}
++                    onChange={(e) => setForm({ ...form, max_carry_forward: e.target.value })}
++                  />
++                </label>
++              )}
++              <label className="check-row">
++                <input
++                  type="checkbox"
++                  checked={form.requires_document}
++                  onChange={(e) => setForm({ ...form, requires_document: e.target.checked })}
++                />
++                Supporting document required
++              </label>
++              {editing !== "new" && (
++                <label className="check-row">
++                  <input
++                    type="checkbox"
++                    checked={form.is_active}
++                    onChange={(e) => setForm({ ...form, is_active: e.target.checked })}
++                  />
++                  Active
++                </label>
++              )}
++            </div>
++
++            <div className="form-actions">
++              <button className="secondary-button" onClick={() => setEditing(null)}>Cancel</button>
++              <button
++                className="primary-button"
++                disabled={!form.name.trim() || (editing === "new" && !form.code.trim())}
++                onClick={save}
++              >
++                {editing === "new" ? "Add" : "Save"}
++              </button>
++            </div>
++          </div>
++        </div>
++      )}
++    </section>
++  );
++}
+diff --git a/frontend/src/pages/admin/ReportingLines.tsx b/frontend/src/pages/admin/ReportingLines.tsx
+new file mode 100644
+index 0000000..deacabb
+--- /dev/null
++++ b/frontend/src/pages/admin/ReportingLines.tsx
+@@ -0,0 +1,134 @@
++import { useEffect, useState } from "react";
++import { getReportingLines, setReportingLine } from "../../services/LeaveApi";
++
++interface Props {
++  token: string;
++}
++
++interface Manager {
++  user_id: number;
++  name: string;
++  designation: string | null;
++}
++
++interface Row {
++  employee_id: number;
++  employee_code: string;
++  name: string;
++  designation: string | null;
++  has_account: boolean;
++  team_lead_user_id: number | null;
++}
++
++export default function ReportingLines({ token }: Props) {
++  const [managers, setManagers] = useState<Manager[]>([]);
++  const [rows, setRows] = useState<Row[]>([]);
++  const [message, setMessage] = useState("");
++  const [notice, setNotice] = useState("");
++  const [reloadKey, setReloadKey] = useState(0);
++
++  useEffect(() => {
++    let active = true;
++    getReportingLines(token)
++      .then((data) => {
++        if (!active) return;
++        setManagers(data.managers);
++        setRows(data.employees);
++      })
++      .catch((error) => {
++        if (active) setMessage(error instanceof Error ? error.message : "Could not load reporting lines");
++      });
++    return () => {
++      active = false;
++    };
++  }, [token, reloadKey]);
++
++  async function change(row: Row, value: string) {
++    setMessage("");
++    setNotice("");
++    try {
++      const result = await setReportingLine(token, row.employee_id, value === "" ? null : Number(value));
++      const moved = result.pending_requests_moved as number;
++      setNotice(
++        `${row.name}: ${result.message.toLowerCase()}.` +
++          (moved > 0 ? ` ${moved} pending leave request(s) moved to the new reviewer.` : ""),
++      );
++      setReloadKey((key) => key + 1);
++    } catch (error) {
++      setMessage(error instanceof Error ? error.message : "Could not update");
++    }
++  }
++
++  return (
++    <section className="content-section">
++      <div className="page-header">
++        <div>
++          <span className="breadcrumb">Workspace / Leave</span>
++          <h1>Reporting Lines</h1>
++          <p>
++            Choose who each employee reports to. That person recommends approval of leave requests; HR
++            makes the final decision.
++          </p>
++        </div>
++      </div>
++
++      <div className="flow-note" style={{ maxWidth: "none" }}>
++        Only employees who have a login account (linked under Employees) can be a reporting person.
++        With no reporting person, requests go straight to HR.
++      </div>
++
++      {message && <p className="error-message">{message}</p>}
++      {notice && <p className="notice">{notice}</p>}
++
++      <div className="employee-panel">
++        <div className="table-wrap">
++          <table>
++            <thead>
++              <tr>
++                <th>EMPLOYEE</th>
++                <th>REPORTS TO</th>
++              </tr>
++            </thead>
++            <tbody>
++              {rows.map((row) => (
++                <tr key={row.employee_id}>
++                  <td>
++                    <strong>{row.name}</strong>
++                    <br />
++                    <small>
++                      {row.employee_code}
++                      {row.designation ? ` · ${row.designation}` : ""}
++                      {!row.has_account && " · no login yet"}
++                    </small>
++                  </td>
++                  <td>
++                    <select
++                      value={row.team_lead_user_id ?? ""}
++                      onChange={(e) => change(row, e.target.value)}
++                      style={{ minWidth: 240, padding: "9px 11px", border: "1px solid #e5e5ed", borderRadius: 7 }}
++                    >
++                      <option value="">None (goes straight to HR)</option>
++                      {managers
++                        .filter((m) => m.name !== row.name)
++                        .map((m) => (
++                          <option key={m.user_id} value={m.user_id}>
++                            {m.name}
++                            {m.designation ? ` · ${m.designation}` : ""}
++                          </option>
++                        ))}
++                    </select>
++                  </td>
++                </tr>
++              ))}
++              {rows.length === 0 && (
++                <tr>
++                  <td colSpan={2}>No active employees found.</td>
++                </tr>
++              )}
++            </tbody>
++          </table>
++        </div>
++      </div>
++    </section>
++  );
++}
+diff --git a/frontend/src/pages/employee/LeaveApply.tsx b/frontend/src/pages/employee/LeaveApply.tsx
+index c4027e9..811ce8a 100644
+--- a/frontend/src/pages/employee/LeaveApply.tsx
++++ b/frontend/src/pages/employee/LeaveApply.tsx
+@@ -1,111 +1,165 @@
+-
+ import { useEffect, useState } from "react";
+-import { applyForLeave, getLeaveTypes } from "../../services/LeaveApi";
++import { applyForLeave, getLeaveFlow, getLeaveTypes } from "../../services/LeaveApi";
+ import type { LeaveType } from "../../types/Leave";
+ 
+ interface Props {
+   token: string;
+ }
+ 
++function dayCount(start: string, end: string) {
++  if (!start || !end) return 0;
++  const diff = (new Date(end).getTime() - new Date(start).getTime()) / 86_400_000;
++  return diff >= 0 ? Math.round(diff) + 1 : 0;
++}
++
+ export default function LeaveApply({ token }: Props) {
+-  const [leaveTypes, setLeaveTypes] = useState<LeaveType[]>([]);
++  const [leaveTypes, setLeaveTypes] = useState<LeaveType[] | null>(null);
++  const [reportsTo, setReportsTo] = useState<string | null>(null);
+   const [leaveTypeId, setLeaveTypeId] = useState("");
+   const [startDate, setStartDate] = useState("");
+   const [endDate, setEndDate] = useState("");
+   const [reason, setReason] = useState("");
+-  const [message, setMessage] = useState("");
++  const [error, setError] = useState("");
++  const [success, setSuccess] = useState("");
+   const [loading, setLoading] = useState(false);
+ 
+   useEffect(() => {
+-    getLeaveTypes(token)
+-      .then((data) => setLeaveTypes(data))
+-      .catch((error) => setMessage(error.message));
++    let active = true;
++    Promise.all([getLeaveTypes(token), getLeaveFlow(token)])
++      .then(([types, flow]) => {
++        if (!active) return;
++        setLeaveTypes(types);
++        setReportsTo(flow.reports_to);
++      })
++      .catch((e) => {
++        if (active) setError(e instanceof Error ? e.message : "Could not load leave options");
++      });
++    return () => {
++      active = false;
++    };
+   }, [token]);
+ 
+   async function handleSubmit(e: React.FormEvent) {
+     e.preventDefault();
+-    setMessage("");
++    setError("");
++    setSuccess("");
+ 
+-    if (new Date(endDate) < new Date(startDate)) {
+-      setMessage("End date cannot be before start date.");
++    if (dayCount(startDate, endDate) === 0) {
++      setError("End date cannot be before start date.");
+       return;
+     }
+ 
+     try {
+       setLoading(true);
+-
+-      const result = await applyForLeave(token, {
++      await applyForLeave(token, {
+         leave_type_id: Number(leaveTypeId),
+         start_date: startDate,
+         end_date: endDate,
+         reason,
+       });
+-
+-      setMessage(result.message || "Leave application submitted successfully.");
++      setSuccess("Leave request submitted. You can track it under My Leave History.");
+       setLeaveTypeId("");
+       setStartDate("");
+       setEndDate("");
+       setReason("");
+-    } catch (error) {
+-      setMessage(error instanceof Error ? error.message : "Submission failed.");
++    } catch (err) {
++      setError(err instanceof Error ? err.message : "Submission failed.");
+     } finally {
+       setLoading(false);
+     }
+   }
+ 
++  const activeTypes = (leaveTypes ?? []).filter((type) => type.is_active);
++  const days = dayCount(startDate, endDate);
++  const selectedType = activeTypes.find((type) => String(type.id) === leaveTypeId);
++
+   return (
+-    <div>
+-      <h2>Apply for Leave</h2>
+-
+-      <form onSubmit={handleSubmit}>
+-        <label>Leave Type</label>
+-        <select
+-          value={leaveTypeId}
+-          onChange={(e) => setLeaveTypeId(e.target.value)}
+-          required
+-        >
+-          <option value="">Select leave type</option>
+-          {leaveTypes
+-            .filter((type) => type.is_active)
+-            .map((type) => (
+-              <option key={type.id} value={type.id}>
+-                {type.name} ({type.code})
+-              </option>
+-            ))}
+-        </select>
+-
+-        <label>Start Date</label>
+-        <input
+-          type="date"
+-          value={startDate}
+-          onChange={(e) => setStartDate(e.target.value)}
+-          required
+-        />
+-
+-        <label>End Date</label>
+-        <input
+-          type="date"
+-          value={endDate}
+-          onChange={(e) => setEndDate(e.target.value)}
+-          min={startDate}
+-          required
+-        />
+-
+-        <label>Reason</label>
+-        <textarea
+-          value={reason}
+-          onChange={(e) => setReason(e.target.value)}
+-          placeholder="Enter the reason for your leave"
+-          required
+-        />
+-
+-        <button type="submit" disabled={loading}>
+-          {loading ? "Submitting..." : "Submit Application"}
+-        </button>
+-      </form>
+-
+-      {message && <p>{message}</p>}
+-    </div>
++    <section className="content-section">
++      <div className="page-header">
++        <div>
++          <span className="breadcrumb">Workspace / Leave</span>
++          <h1>Apply for Leave</h1>
++          <p>Submit a leave request for approval.</p>
++        </div>
++      </div>
++
++      <div className="flow-note">
++        {reportsTo ? (
++          <>
++            Your request goes to <strong>{reportsTo}</strong> (your reporting person) for a
++            recommendation, then to <strong>HR for the final decision</strong>.
++          </>
++        ) : (
++          <>
++            No reporting person is assigned to you yet, so your request goes straight to{" "}
++            <strong>HR for the final decision</strong>.
++          </>
++        )}
++      </div>
++
++      {error && <p className="error-message">{error}</p>}
++      {success && <p className="notice">{success}</p>}
++
++      {leaveTypes && activeTypes.length === 0 && (
++        <div className="warning-box">
++          No leave types are set up yet. Please ask HR to add them under Leave Types.
++        </div>
++      )}
++
++      <div className="employee-panel">
++        <form className="plain-form" onSubmit={handleSubmit}>
++          <label className="full">
++            Leave type
++            <select value={leaveTypeId} onChange={(e) => setLeaveTypeId(e.target.value)} required>
++              <option value="">Select leave type</option>
++              {activeTypes.map((type) => (
++                <option key={type.id} value={type.id}>
++                  {type.name} ({type.code}) · {type.is_paid ? "Paid" : "Unpaid"}
++                </option>
++              ))}
++            </select>
++          </label>
++
++          <label>
++            From
++            <input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} required />
++          </label>
++          <label>
++            To
++            <input
++              type="date"
++              value={endDate}
++              min={startDate}
++              onChange={(e) => setEndDate(e.target.value)}
++              required
++            />
++          </label>
++
++          {days > 0 && (
++            <p className="muted full" style={{ margin: 0 }}>
++              {days} day{days === 1 ? "" : "s"} requested
++              {selectedType && !selectedType.is_paid && " (unpaid: salary is deducted for these days)"}
++            </p>
++          )}
++
++          <label className="full">
++            Reason
++            <textarea
++              rows={3}
++              value={reason}
++              onChange={(e) => setReason(e.target.value)}
++              placeholder="Why do you need this leave?"
++              required
++            />
++          </label>
++
++          <div className="full">
++            <button className="primary-button" type="submit" disabled={loading || activeTypes.length === 0}>
++              {loading ? "Submitting..." : "Submit request"}
++            </button>
++          </div>
++        </form>
++      </div>
++    </section>
+   );
+ }
+-
+diff --git a/frontend/src/pages/employee/MyLeaves.tsx b/frontend/src/pages/employee/MyLeaves.tsx
+index b2386d4..1655e76 100644
+--- a/frontend/src/pages/employee/MyLeaves.tsx
++++ b/frontend/src/pages/employee/MyLeaves.tsx
+@@ -1,57 +1,112 @@
+-
+ import { useEffect, useState } from "react";
++import StatusPill from "../../components/StatusPill";
+ import { getMyLeaves } from "../../services/LeaveApi";
+ import type { LeaveApplication } from "../../types/Leave";
++import { timeAgo } from "../../utils/time";
+ 
+ interface Props {
+   token: string;
+ }
+ 
+ export default function MyLeaves({ token }: Props) {
+-  const [leaves, setLeaves] = useState<LeaveApplication[]>([]);
+-  const [message, setMessage] = useState("Loading leave history...");
++  const [leaves, setLeaves] = useState<LeaveApplication[] | null>(null);
++  const [message, setMessage] = useState("");
+ 
+   useEffect(() => {
++    let active = true;
+     getMyLeaves(token)
+-      .then((data) => {
+-        setLeaves(data);
+-        setMessage(data.length ? "" : "No leave applications found.");
+-      })
+-      .catch((error) => setMessage(error.message));
++      .then((data) => active && setLeaves(data))
++      .catch((error) => {
++        if (active) setMessage(error instanceof Error ? error.message : "Could not load leave history");
++      });
++    return () => {
++      active = false;
++    };
+   }, [token]);
+ 
+   return (
+-    <div>
+-      <h2>My Leave History</h2>
++    <section className="content-section">
++      <div className="page-header">
++        <div>
++          <span className="breadcrumb">Workspace / Leave</span>
++          <h1>My Leave History</h1>
++          <p>Track your requests. HR gives the final decision.</p>
++        </div>
++      </div>
+ 
+-      {message && <p>{message}</p>}
++      {message && <p className="error-message">{message}</p>}
+ 
+-      {leaves.length > 0 && (
+-        <table>
+-          <thead>
+-            <tr>
+-              <th>Leave Type</th>
+-              <th>From</th>
+-              <th>To</th>
+-              <th>Team Lead</th>
+-              <th>HR</th>
+-              <th>Final Status</th>
+-            </tr>
+-          </thead>
+-          <tbody>
+-            {leaves.map((leave) => (
+-              <tr key={leave.id}>
+-                <td>{leave.leave_type_id}</td>
+-                <td>{leave.start_date}</td>
+-                <td>{leave.end_date}</td>
+-                <td>{leave.team_lead_status}</td>
+-                <td>{leave.hr_status}</td>
+-                <td>{leave.status}</td>
++      <div className="employee-panel">
++        <div className="table-wrap">
++          <table>
++            <thead>
++              <tr>
++                <th>LEAVE</th>
++                <th>DATES</th>
++                <th>REPORTING PERSON</th>
++                <th>HR</th>
++                <th>FINAL</th>
++                <th>APPLIED</th>
+               </tr>
+-            ))}
+-          </tbody>
+-        </table>
+-      )}
+-    </div>
++            </thead>
++            <tbody>
++              {leaves?.map((leave) => (
++                <tr key={leave.id}>
++                  <td>
++                    <strong>{leave.leave_type_name ?? `Type #${leave.leave_type_id}`}</strong>
++                    <br />
++                    <small>
++                      {leave.days} day{leave.days === 1 ? "" : "s"}
++                      {leave.is_paid === false ? " · unpaid" : ""}
++                    </small>
++                  </td>
++                  <td>
++                    {leave.start_date}
++                    {leave.end_date !== leave.start_date && <> → {leave.end_date}</>}
++                    <br />
++                    <small>{leave.reason}</small>
++                  </td>
++                  <td>
++                    {leave.reviewer_name ? (
++                      <>
++                        <StatusPill value={leave.team_lead_status} />
++                        <br />
++                        <small>{leave.reviewer_name}</small>
++                        {leave.team_lead_remarks && (
++                          <>
++                            <br />
++                            <small>“{leave.team_lead_remarks}”</small>
++                          </>
++                        )}
++                      </>
++                    ) : (
++                      <small>None assigned</small>
++                    )}
++                  </td>
++                  <td>
++                    <StatusPill value={leave.hr_status} />
++                    {leave.hr_remarks && (
++                      <>
++                        <br />
++                        <small>“{leave.hr_remarks}”</small>
++                      </>
++                    )}
++                  </td>
++                  <td>
++                    <StatusPill value={leave.status} />
++                  </td>
++                  <td>{timeAgo(leave.applied_at + "Z")}</td>
++                </tr>
++              ))}
++              {leaves && leaves.length === 0 && (
++                <tr>
++                  <td colSpan={6}>You haven't applied for any leave yet.</td>
++                </tr>
++              )}
++            </tbody>
++          </table>
++        </div>
++      </div>
++    </section>
+   );
+ }
+diff --git a/frontend/src/pages/teamlead/LeaveReview.tsx b/frontend/src/pages/teamlead/LeaveReview.tsx
+index f9bf0a9..d5136bb 100644
+--- a/frontend/src/pages/teamlead/LeaveReview.tsx
++++ b/frontend/src/pages/teamlead/LeaveReview.tsx
+@@ -1,5 +1,5 @@
+-
+ import { useEffect, useState } from "react";
++import StatusPill from "../../components/StatusPill";
+ import { getLeaveReviewQueue, reviewAsTeamLead } from "../../services/LeaveApi";
+ import type { LeaveApplication } from "../../types/Leave";
+ 
+@@ -8,86 +8,120 @@ interface Props {
+ }
+ 
+ export default function LeaveReviews({ token }: Props) {
+-  const [applications, setApplications] = useState<LeaveApplication[]>([]);
++  const [applications, setApplications] = useState<LeaveApplication[] | null>(null);
+   const [remarks, setRemarks] = useState<Record<number, string>>({});
+-  const [loadingId, setLoadingId] = useState<number | null>(null);
+-  const [message, setMessage] = useState("Loading review queue...");
+-
+-  async function loadApplications() {
+-    try {
+-      const data = await getLeaveReviewQueue(token);
+-      setApplications(data);
+-      setMessage(data.length ? "" : "No leave applications waiting for your review.");
+-    } catch (error) {
+-      setMessage(error instanceof Error ? error.message : "Could not load review queue.");
+-    }
+-  }
++  const [busyId, setBusyId] = useState<number | null>(null);
++  const [message, setMessage] = useState("");
++  const [notice, setNotice] = useState("");
++  const [reloadKey, setReloadKey] = useState(0);
+ 
+   useEffect(() => {
+-    loadApplications();
+-  }, [token]);
+-
+-  async function handleReview(id: number, decision: "Approve" | "Reject") {
+-    try {
+-      setLoadingId(id);
+-      setMessage("");
+-
+-      const result = await reviewAsTeamLead(token, id, {
+-        decision,
+-        remarks: remarks[id] || "",
++    let active = true;
++    getLeaveReviewQueue(token)
++      .then((data) => active && setApplications(data))
++      .catch((error) => {
++        if (active) setMessage(error instanceof Error ? error.message : "Could not load requests");
+       });
++    return () => {
++      active = false;
++    };
++  }, [token, reloadKey]);
+ 
+-      setMessage(result.message || "Review submitted.");
+-      await loadApplications();
++  async function review(id: number, decision: "Approve" | "Reject") {
++    setBusyId(id);
++    setMessage("");
++    setNotice("");
++    try {
++      await reviewAsTeamLead(token, id, { decision, remarks: remarks[id] || "" });
++      setNotice("Your recommendation was sent to HR for the final decision.");
++      setReloadKey((key) => key + 1);
+     } catch (error) {
+-      setMessage(error instanceof Error ? error.message : "Review failed.");
++      setMessage(error instanceof Error ? error.message : "Review failed");
+     } finally {
+-      setLoadingId(null);
++      setBusyId(null);
+     }
+   }
+ 
+-  return (
+-    <div>
+-      <h2>Team Lead Leave Reviews</h2>
++  const waiting = applications?.filter((a) => a.team_lead_status === "Pending" && a.hr_status === "Pending") ?? [];
++  const others = applications?.filter((a) => !waiting.includes(a)) ?? [];
+ 
+-      {message && <p>{message}</p>}
++  return (
++    <section className="content-section">
++      <div className="page-header">
++        <div>
++          <span className="breadcrumb">Workspace / Leave</span>
++          <h1>Team Leave Requests</h1>
++          <p>Approve or reject your team's requests. HR makes the final decision.</p>
++        </div>
++      </div>
+ 
+-      {applications.map((application) => (
+-        <div key={application.id} className="leave-review-card">
+-          <h3>Application #{application.id}</h3>
+-          <p>Employee ID: {application.employee_id}</p>
+-          <p>Leave Type ID: {application.leave_type_id}</p>
+-          <p>From: {application.start_date}</p>
+-          <p>To: {application.end_date}</p>
+-          <p>Reason: {application.reason}</p>
+-          <p>Status: {application.team_lead_status}</p>
++      {message && <p className="error-message">{message}</p>}
++      {notice && <p className="notice">{notice}</p>}
+ 
+-          <textarea
+-            placeholder="Enter review remarks (optional)"
+-            value={remarks[application.id] || ""}
+-            onChange={(e) =>
+-              setRemarks((current) => ({
+-                ...current,
+-                [application.id]: e.target.value,
+-              }))
+-            }
+-          />
++      <div className="feed">
++        {applications && waiting.length === 0 && (
++          <div className="employee-panel">
++            <p className="muted">No requests are waiting for your review.</p>
++          </div>
++        )}
+ 
+-          <button
+-            disabled={loadingId !== null}
+-            onClick={() => handleReview(application.id, "Approve")}
+-          >
+-            {loadingId === application.id ? "Processing..." : "Approve"}
+-          </button>
++        {waiting.map((a) => (
++          <div key={a.id} className="employee-panel leave-card">
++            <div className="panel-heading">
++              <div>
++                <h2>{a.employee_name}</h2>
++                <p>{a.employee_code}</p>
++              </div>
++              <StatusPill value="Pending" />
++            </div>
++            <div className="meta">
++              <strong>{a.leave_type_name}</strong>
++              <span>
++                {a.start_date}
++                {a.end_date !== a.start_date && <> → {a.end_date}</>} · {a.days} day
++                {a.days === 1 ? "" : "s"}
++              </span>
++              {a.is_paid === false && <span className="pill pill-grey">Unpaid</span>}
++            </div>
++            <p style={{ margin: 0, fontSize: 13 }}>{a.reason}</p>
++            <textarea
++              placeholder="Remarks for HR (optional)"
++              value={remarks[a.id] || ""}
++              onChange={(e) => setRemarks((current) => ({ ...current, [a.id]: e.target.value }))}
++            />
++            <div className="tab-row" style={{ margin: 0 }}>
++              <button className="primary-button" disabled={busyId !== null} onClick={() => review(a.id, "Approve")}>
++                Approve
++              </button>
++              <button className="reject-button" disabled={busyId !== null} onClick={() => review(a.id, "Reject")}>
++                Reject
++              </button>
++            </div>
++          </div>
++        ))}
+ 
+-          <button
+-            disabled={loadingId !== null}
+-            onClick={() => handleReview(application.id, "Reject")}
+-          >
+-            Reject
+-          </button>
+-        </div>
+-      ))}
+-    </div>
++        {others.length > 0 && <h3 style={{ margin: "10px 0 0", fontSize: 13 }}>Already reviewed</h3>}
++        {others.map((a) => (
++          <div key={a.id} className="employee-panel leave-card">
++            <div className="panel-heading">
++              <div>
++                <h2>{a.employee_name}</h2>
++                <p>
++                  {a.leave_type_name} · {a.start_date}
++                  {a.end_date !== a.start_date && <> → {a.end_date}</>} · {a.days} day
++                  {a.days === 1 ? "" : "s"}
++                </p>
++              </div>
++              <StatusPill value={a.status} />
++            </div>
++            <div className="decision-line">
++              Your recommendation: <StatusPill value={a.team_lead_status} /> · HR decision:{" "}
++              <StatusPill value={a.hr_status} />
++              {a.hr_remarks && <> · “{a.hr_remarks}”</>}
++            </div>
++          </div>
++        ))}
++      </div>
++    </section>
+   );
+ }
+diff --git a/frontend/src/services/LeaveApi.ts b/frontend/src/services/LeaveApi.ts
+index b1c6351..eac527a 100644
+--- a/frontend/src/services/LeaveApi.ts
++++ b/frontend/src/services/LeaveApi.ts
+@@ -100,3 +100,24 @@ export function assignTeamLead(
+     { method: "PUT" }
+   );
+ }
++
++// Who reviews my leave first?
++export function getLeaveFlow(token: string) {
++  return request("/leave-applications/flow", token);
++}
++
++// HR: reporting lines ("reports to")
++export function getReportingLines(token: string) {
++  return request("/reporting-lines", token);
++}
++
++export function setReportingLine(
++  token: string,
++  employeeId: number,
++  teamLeadUserId: number | null
++) {
++  return request(`/reporting-lines/${employeeId}`, token, {
++    method: "PUT",
++    body: JSON.stringify({ team_lead_user_id: teamLeadUserId }),
++  });
++}
+diff --git a/frontend/src/types/Leave.ts b/frontend/src/types/Leave.ts
+index 552e4c5..a73a52b 100644
+--- a/frontend/src/types/Leave.ts
++++ b/frontend/src/types/Leave.ts
+@@ -23,4 +23,11 @@ export interface LeaveApplication {
+   hr_remarks?: string | null;
+   status: string;
+   applied_at: string;
+-}
+\ No newline at end of file
++  employee_name?: string | null;
++  employee_code?: string | null;
++  leave_type_name?: string | null;
++  leave_type_code?: string | null;
++  is_paid?: boolean | null;
++  days?: number | null;
++  reviewer_name?: string | null;
++}

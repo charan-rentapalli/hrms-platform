@@ -9,6 +9,8 @@ const COLORS: Record<string, string> = {
   Closed: "pill-grey",
   Applied: "pill-blue",
   Referral: "pill-orange",
+  Pending: "pill-orange",
+  Approved: "pill-green",
 };
 
 export default function StatusPill({ value }: { value: string }) {

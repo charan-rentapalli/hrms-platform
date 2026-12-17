@@ -12,6 +12,8 @@ import Engage from "./pages/shared/Engage";
 import Jobs from "./pages/employee/Jobs";
 import Directory from "./pages/employee/Directory";
 import Hiring from "./pages/admin/Hiring";
+import LeaveTypes from "./pages/admin/LeaveTypes";
+import ReportingLines from "./pages/admin/ReportingLines";
 import { getLeaveReviewQueue } from "./services/LeaveApi";
 
 type AuthUser = {
@@ -766,6 +768,18 @@ if (currentUser.role.toLowerCase() !== "admin") {
   ▧ <span>Leave Approvals</span>
 </div>
         <div
+          className={`nav-item ${activePage === "leave-types" ? "selected" : ""}`}
+          onClick={() => setActivePage("leave-types")}
+        >
+          ☷ <span>Leave Types</span>
+        </div>
+        <div
+          className={`nav-item ${activePage === "reporting-lines" ? "selected" : ""}`}
+          onClick={() => setActivePage("reporting-lines")}
+        >
+          ⇅ <span>Reporting Lines</span>
+        </div>
+        <div
           className={`nav-item ${activePage === "payroll" ? "selected" : ""}`}
           onClick={() => setActivePage("payroll")}
         >
@@ -819,6 +833,10 @@ if (currentUser.role.toLowerCase() !== "admin") {
   <Engage token={token!} />
 ) : activePage === "hiring" ? (
   <Hiring token={token!} />
+) : activePage === "leave-types" ? (
+  <LeaveTypes token={token!} />
+) : activePage === "reporting-lines" ? (
+  <ReportingLines token={token!} />
 ) : activePage === "leave-approvals" ? (
   <LeaveApprovals token={token!} />
 ) : activePage === "departments" ? (

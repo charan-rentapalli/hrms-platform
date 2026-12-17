@@ -344,3 +344,16 @@ td { padding: 15px 10px; font-size: 11px; color: #656b7e; border-bottom: 1px sol
 .job-detail h3 { font-size: 12px; margin: 12px 0 4px; color: #30354a; }
 .job-detail p { margin: 0; white-space: pre-wrap; }
 .employee-form textarea, .employee-form select { border: 1px solid #e5e5ed; border-radius: 7px; padding: 10px 11px; font: inherit; font-size: 12px; box-sizing: border-box; width: 100%; }
+
+/* ---- Leave ---- */
+.plain-form { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; max-width: 640px; }
+.plain-form label { display: flex; flex-direction: column; gap: 6px; font-size: 11px; font-weight: 600; color: #555a70; }
+.plain-form input, .plain-form select, .plain-form textarea { border: 1px solid #e5e5ed; border-radius: 7px; padding: 10px 11px; font: inherit; font-size: 12px; background: white; box-sizing: border-box; width: 100%; }
+.plain-form .full { grid-column: 1 / -1; }
+.flow-note { background: #f4f2ff; color: #4c40b8; border-radius: 8px; padding: 12px 14px; font-size: 12px; margin: 0 0 18px; max-width: 640px; }
+.leave-card { display: flex; flex-direction: column; gap: 10px; }
+.leave-card .meta { font-size: 12px; color: #70758a; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.leave-card .decision-line { font-size: 12px; color: #3d4256; }
+.leave-card textarea { border: 1px solid #e5e5ed; border-radius: 7px; padding: 10px 11px; font: inherit; font-size: 12px; width: 100%; box-sizing: border-box; min-height: 56px; }
+.reject-button { background: #fff0f0; color: #bd4242; border: 1px solid #f3d0d0; border-radius: 7px; padding: 10px 16px; font-size: 12px; font-weight: 600; cursor: pointer; }
+@media (max-width: 700px) { .plain-form { grid-template-columns: 1fr; } }

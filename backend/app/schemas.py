@@ -147,6 +147,13 @@ class LeaveApplicationResponse(BaseModel):
     hr_remarks: str | None
     status: str
     applied_at: datetime
+    employee_name: str | None = None
+    employee_code: str | None = None
+    leave_type_name: str | None = None
+    leave_type_code: str | None = None
+    is_paid: bool | None = None
+    days: int | None = None
+    reviewer_name: str | None = None
 
 class LeaveTypeUpdate(BaseModel):
     name: str | None = None

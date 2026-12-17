@@ -15,6 +15,12 @@ from app.payroll import router as payroll_router
 from app.engage import router as engage_router
 from app.hiring import router as hiring_router
 from app.directory import router as directory_router
+from app.leave_extras import (
+    router as leave_extras_router,
+    enrich_leave_applications,
+    find_overlapping_leave,
+    seed_default_leave_types,
+)
 from app.auth import (
     create_access_token,
     get_current_user,
@@ -24,6 +30,7 @@ from app.auth import (
 
 # Create database tables
 Base.metadata.create_all(bind=engine)
+seed_default_leave_types()
 
 app = FastAPI(title="HRMS API")
 app.include_router(attendance_router)
@@ -31,6 +38,7 @@ app.include_router(payroll_router)
 app.include_router(engage_router)
 app.include_router(hiring_router)
 app.include_router(directory_router)
+app.include_router(leave_extras_router)
 def require_admin(
     current_user: models.User = Depends(get_current_user),
 ):
@@ -519,6 +527,18 @@ def apply_for_leave(
             detail="Active leave type not found"
         )
 
+    overlap = find_overlapping_leave(
+        db, employee.id, application.start_date, application.end_date
+    )
+    if overlap:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "You already have a leave request for these dates "
+                f"({overlap.start_date} to {overlap.end_date}, {overlap.status})"
+            ),
+        )
+
     new_application = models.LeaveApplication(
         employee_id=employee.id,
         leave_type_id=application.leave_type_id,
@@ -532,7 +552,7 @@ def apply_for_leave(
     db.commit()
     db.refresh(new_application)
 
-    return new_application
+    return enrich_leave_applications(db, [new_application])[0]
 
 @app.get(
     "/leave-applications/me",
@@ -558,11 +578,13 @@ def get_my_leave_applications(
             detail="No employee record linked to this account"
         )
 
-    return db.query(models.LeaveApplication).filter(
+    rows = db.query(models.LeaveApplication).filter(
         models.LeaveApplication.employee_id == employee.id
     ).order_by(
         models.LeaveApplication.applied_at.desc()
     ).all()
+
+    return enrich_leave_applications(db, rows)
 
 # ---------------- TEAM LEAD LEAVE REVIEW ----------------
 
@@ -689,9 +711,11 @@ def get_leave_review_queue(
             models.LeaveApplication.assigned_team_lead_id == current_user.id
         )
 
-    return query.order_by(
+    rows = query.order_by(
         models.LeaveApplication.applied_at.desc()
     ).all()
+
+    return enrich_leave_applications(db, rows)
 
 # ---------------- TEAM LEAD ASSIGNMENT ----------------
 

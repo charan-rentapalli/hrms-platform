@@ -23,4 +23,11 @@ export interface LeaveApplication {
   hr_remarks?: string | null;
   status: string;
   applied_at: string;
+  employee_name?: string | null;
+  employee_code?: string | null;
+  leave_type_name?: string | null;
+  leave_type_code?: string | null;
+  is_paid?: boolean | null;
+  days?: number | null;
+  reviewer_name?: string | null;
 }

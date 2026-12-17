@@ -100,3 +100,24 @@ export function assignTeamLead(
     { method: "PUT" }
   );
 }
+
+// Who reviews my leave first?
+export function getLeaveFlow(token: string) {
+  return request("/leave-applications/flow", token);
+}
+
+// HR: reporting lines ("reports to")
+export function getReportingLines(token: string) {
+  return request("/reporting-lines", token);
+}
+
+export function setReportingLine(
+  token: string,
+  employeeId: number,
+  teamLeadUserId: number | null
+) {
+  return request(`/reporting-lines/${employeeId}`, token, {
+    method: "PUT",
+    body: JSON.stringify({ team_lead_user_id: teamLeadUserId }),
+  });
+}

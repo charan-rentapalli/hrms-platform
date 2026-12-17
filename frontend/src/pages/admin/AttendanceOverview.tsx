@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { getDailyAttendance, getMonthlySummary } from "../../services/AttendanceApi";
 import type { DailyResponse, SummaryResponse } from "../../types/Attendance";
+import AttendanceCorrections from "./AttendanceCorrections";
 import { formatHours, formatMinutes, formatTime } from "../../utils/format";
 
 interface Props {
@@ -17,7 +18,7 @@ function todayString() {
 }
 
 export default function AttendanceOverview({ token }: Props) {
-  const [tab, setTab] = useState<"daily" | "monthly">("daily");
+  const [tab, setTab] = useState<"daily" | "monthly" | "corrections">("daily");
   const [day, setDay] = useState(todayString());
   const [month, setMonth] = useState(todayString().slice(0, 7));
   const [daily, setDaily] = useState<DailyResponse | null>(null);
@@ -25,6 +26,7 @@ export default function AttendanceOverview({ token }: Props) {
   const [message, setMessage] = useState("");
 
   useEffect(() => {
+    if (tab === "corrections") return;
     let active = true;
 
     const load =
@@ -68,7 +70,13 @@ export default function AttendanceOverview({ token }: Props) {
         >
           Monthly summary
         </button>
-        {tab === "daily" ? (
+        <button
+          className={tab === "corrections" ? "primary-button" : "secondary-button"}
+          onClick={() => setTab("corrections")}
+        >
+          Corrections
+        </button>
+        {tab === "corrections" ? null : tab === "daily" ? (
           <input
             type="date"
             value={day}
@@ -83,7 +91,9 @@ export default function AttendanceOverview({ token }: Props) {
         )}
       </div>
 
-      {message && <p className="error-message">{message}</p>}
+      {tab === "corrections" && <AttendanceCorrections token={token} />}
+
+      {message && tab !== "corrections" && <p className="error-message">{message}</p>}
 
       {tab === "daily" && daily && (
         <div className="employee-panel">

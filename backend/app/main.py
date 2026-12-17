@@ -11,6 +11,7 @@ from sqlalchemy import text
 from app.database import engine, Base, get_db
 from app import models, schemas
 from app.attendance import router as attendance_router
+from app.attendance_admin import router as attendance_admin_router
 from app.payroll import router as payroll_router
 from app.engage import router as engage_router
 from app.hiring import router as hiring_router
@@ -34,6 +35,7 @@ seed_default_leave_types()
 
 app = FastAPI(title="HRMS API")
 app.include_router(attendance_router)
+app.include_router(attendance_admin_router)
 app.include_router(payroll_router)
 app.include_router(engage_router)
 app.include_router(hiring_router)

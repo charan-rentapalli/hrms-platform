@@ -258,3 +258,19 @@ class JobApplication(Base):
     hr_notes = Column(String(1000), nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow)
+
+
+class AttendanceCorrection(Base):
+    """Audit trail of every change HR makes to attendance."""
+    __tablename__ = "attendance_corrections"
+
+    id = Column(Integer, primary_key=True, index=True)
+    employee_id = Column(Integer, ForeignKey("employees.id"), nullable=False, index=True)
+    work_date = Column(Date, nullable=False, index=True)
+    session_id = Column(Integer, nullable=True)  # no FK: the session may be deleted
+    action = Column(String(20), nullable=False)  # added / edited / deleted
+    before_data = Column(String(500), nullable=True)  # JSON
+    after_data = Column(String(500), nullable=True)  # JSON
+    reason = Column(String(300), nullable=False)
+    corrected_by = Column(Integer, ForeignKey("users.id"), nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow)

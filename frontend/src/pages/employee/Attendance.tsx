@@ -186,7 +186,17 @@ export default function Attendance({ token }: Props) {
                 <tbody>
                   {history.days.map((day) => (
                     <tr key={day.work_date}>
-                      <td>{day.work_date}</td>
+                      <td>
+                        {day.work_date}
+                        {day.corrected && (
+                          <>
+                            {" "}
+                            <span className="pill pill-blue" title="HR updated this day's attendance">
+                              Corrected by HR
+                            </span>
+                          </>
+                        )}
+                      </td>
                       <td>{formatTime(day.first_check_in)}</td>
                       <td>
                         {day.missed_checkout ? (

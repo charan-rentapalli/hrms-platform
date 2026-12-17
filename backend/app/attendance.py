@@ -129,6 +129,21 @@ def load_day_summaries(
     return {key: summarize_day(items, now) for key, items in grouped.items()}
 
 
+def corrected_dates(db: Session, employee_id: int, start: date, end: date) -> set[date]:
+    """Days in the range where HR changed this employee's attendance."""
+    rows = (
+        db.query(models.AttendanceCorrection.work_date)
+        .filter(
+            models.AttendanceCorrection.employee_id == employee_id,
+            models.AttendanceCorrection.work_date >= start,
+            models.AttendanceCorrection.work_date <= end,
+        )
+        .distinct()
+        .all()
+    )
+    return {r[0] for r in rows}
+
+
 def todays_sessions(db: Session, employee_id: int, today: date):
     return (
         db.query(models.AttendanceSession)
@@ -232,6 +247,10 @@ def get_my_attendance(
 
     summaries = load_day_summaries(db, employee.id, start, end, now_local())
     days = sorted(summaries.values(), key=lambda d: d["work_date"], reverse=True)
+
+    corrected = corrected_dates(db, employee.id, start, end)
+    for d in days:
+        d["corrected"] = d["work_date"] in corrected
 
     return {
         "month": f"{start.year:04d}-{start.month:02d}",

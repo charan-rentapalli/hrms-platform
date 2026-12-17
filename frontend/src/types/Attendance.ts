@@ -16,6 +16,7 @@ export interface DaySummary {
   work_mode?: string;
   working_now?: boolean;
   missed_checkout?: boolean;
+  corrected?: boolean;
   sessions: AttendanceSession[];
 }
 
@@ -68,4 +69,40 @@ export interface SummaryRow {
 export interface SummaryResponse {
   month: string;
   rows: SummaryRow[];
+}
+
+export interface MissedRow {
+  employee_id: number;
+  employee_code: string | null;
+  name: string;
+  work_date: string;
+  first_check_in: string | null;
+  worked_hours: number;
+  session_count: number;
+}
+
+export interface EmployeeMonthResponse {
+  employee: { id: number; employee_code: string; name: string };
+  month: string;
+  payroll_finalized: boolean;
+  days: DaySummary[];
+}
+
+export interface SessionSnapshot {
+  check_in: string;
+  check_out: string | null;
+  work_mode: string;
+}
+
+export interface Correction {
+  id: number;
+  employee_id: number;
+  employee_name: string;
+  work_date: string;
+  action: "added" | "edited" | "deleted";
+  before: SessionSnapshot | null;
+  after: SessionSnapshot | null;
+  reason: string;
+  corrected_by: string;
+  created_at: string;
 }

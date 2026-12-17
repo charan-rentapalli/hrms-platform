@@ -1,0 +1,1111 @@
+diff --git a/backend/app/attendance.py b/backend/app/attendance.py
+index 12466cd..0b7adf1 100644
+--- a/backend/app/attendance.py
++++ b/backend/app/attendance.py
+@@ -129,6 +129,21 @@ def load_day_summaries(
+     return {key: summarize_day(items, now) for key, items in grouped.items()}
+ 
+ 
++def corrected_dates(db: Session, employee_id: int, start: date, end: date) -> set[date]:
++    """Days in the range where HR changed this employee's attendance."""
++    rows = (
++        db.query(models.AttendanceCorrection.work_date)
++        .filter(
++            models.AttendanceCorrection.employee_id == employee_id,
++            models.AttendanceCorrection.work_date >= start,
++            models.AttendanceCorrection.work_date <= end,
++        )
++        .distinct()
++        .all()
++    )
++    return {r[0] for r in rows}
++
++
+ def todays_sessions(db: Session, employee_id: int, today: date):
+     return (
+         db.query(models.AttendanceSession)
+@@ -233,6 +248,10 @@ def get_my_attendance(
+     summaries = load_day_summaries(db, employee.id, start, end, now_local())
+     days = sorted(summaries.values(), key=lambda d: d["work_date"], reverse=True)
+ 
++    corrected = corrected_dates(db, employee.id, start, end)
++    for d in days:
++        d["corrected"] = d["work_date"] in corrected
++
+     return {
+         "month": f"{start.year:04d}-{start.month:02d}",
+         "summary": {
+diff --git a/backend/app/attendance_admin.py b/backend/app/attendance_admin.py
+new file mode 100644
+index 0000000..7eb5206
+--- /dev/null
++++ b/backend/app/attendance_admin.py
+@@ -0,0 +1,377 @@
++"""HR tools to correct attendance: fix missed check-outs, add or edit sessions,
++remove wrong ones. Every change needs a reason and is kept in an audit trail."""
++import json
++from datetime import date, datetime, time
++
++from fastapi import APIRouter, Depends, HTTPException, Query
++from pydantic import BaseModel, Field
++from sqlalchemy.orm import Session
++
++from app import models
++from app.attendance import (
++    WORK_MODES,
++    corrected_dates,
++    load_day_summaries,
++    now_local,
++    parse_month,
++    require_admin,
++)
++from app.database import get_db
++
++router = APIRouter(prefix="/attendance/admin", tags=["Attendance corrections"])
++
++
++class SessionCreate(BaseModel):
++    employee_id: int
++    work_date: date
++    check_in: time
++    check_out: time
++    work_mode: str = "Office"
++    reason: str = Field(min_length=1, max_length=300)
++
++
++class SessionUpdate(BaseModel):
++    check_in: time
++    check_out: time | None = None
++    work_mode: str = "Office"
++    reason: str = Field(min_length=1, max_length=300)
++
++
++def month_label(day: date) -> str:
++    return f"{day.year:04d}-{day.month:02d}"
++
++
++def clean_reason(reason: str) -> str:
++    reason = reason.strip()
++    if len(reason) < 3:
++        raise HTTPException(status_code=422, detail="Please give a reason for the correction")
++    return reason
++
++
++def snapshot(s: models.AttendanceSession | None) -> str | None:
++    if s is None:
++        return None
++    return json.dumps(
++        {
++            "check_in": s.check_in.strftime("%H:%M"),
++            "check_out": s.check_out.strftime("%H:%M") if s.check_out else None,
++            "work_mode": s.work_mode,
++        }
++    )
++
++
++def ensure_month_open(db: Session, employee_id: int, work_date: date):
++    """Payslips that are already finalized must not change silently."""
++    finalized = (
++        db.query(models.Payslip)
++        .filter(
++            models.Payslip.employee_id == employee_id,
++            models.Payslip.month == month_label(work_date),
++            models.Payslip.status == "Finalized",
++        )
++        .first()
++    )
++    if finalized:
++        raise HTTPException(
++            status_code=409,
++            detail=(
++                f"Payroll for {month_label(work_date)} is finalized. "
++                "Reopen that month in Payroll before correcting attendance."
++            ),
++        )
++
++
++def validate_times(
++    db: Session,
++    employee_id: int,
++    work_date: date,
++    check_in: time,
++    check_out: time | None,
++    work_mode: str,
++    exclude_id: int | None,
++) -> tuple[datetime, datetime | None]:
++    now = now_local()
++    if work_mode not in WORK_MODES:
++        raise HTTPException(status_code=422, detail="Work mode must be Office or WFH")
++
++    start = datetime.combine(work_date, check_in)
++    end = datetime.combine(work_date, check_out) if check_out is not None else None
++
++    if end is None and work_date != now.date():
++        raise HTTPException(
++            status_code=422, detail="A check-out time is required for days before today"
++        )
++    if end is not None and end <= start:
++        raise HTTPException(status_code=422, detail="Check-out must be after check-in")
++    if start > now or (end is not None and end > now):
++        raise HTTPException(status_code=422, detail="Times cannot be in the future")
++
++    others = (
++        db.query(models.AttendanceSession)
++        .filter(
++            models.AttendanceSession.employee_id == employee_id,
++            models.AttendanceSession.work_date == work_date,
++        )
++        .all()
++    )
++    new_end = end or now
++    for other in others:
++        if exclude_id is not None and other.id == exclude_id:
++            continue
++        if other.check_out is None and end is None:
++            raise HTTPException(status_code=409, detail="There is already an open session on this day")
++        # A session still open on a past day has an unknown end: treat it as a point in time
++        other_end = other.check_out or (now if work_date == now.date() else other.check_in)
++        if start < other_end and other.check_in < new_end:
++            raise HTTPException(
++                status_code=409,
++                detail=(
++                    "These times overlap another session on the same day "
++                    f"({other.check_in:%H:%M} to {other_end:%H:%M})"
++                ),
++            )
++    return start, end
++
++
++def log_correction(
++    db: Session,
++    admin: models.User,
++    employee_id: int,
++    work_date: date,
++    session_id: int | None,
++    action: str,
++    before: str | None,
++    after: str | None,
++    reason: str,
++):
++    db.add(
++        models.AttendanceCorrection(
++            employee_id=employee_id,
++            work_date=work_date,
++            session_id=session_id,
++            action=action,
++            before_data=before,
++            after_data=after,
++            reason=reason,
++            corrected_by=admin.id,
++            created_at=datetime.utcnow(),
++        )
++    )
++
++
++def get_employee_or_404(db: Session, employee_id: int) -> models.Employee:
++    employee = db.query(models.Employee).filter(models.Employee.id == employee_id).first()
++    if not employee:
++        raise HTTPException(status_code=404, detail="Employee not found")
++    return employee
++
++
++def get_session_or_404(db: Session, session_id: int) -> models.AttendanceSession:
++    session = (
++        db.query(models.AttendanceSession)
++        .filter(models.AttendanceSession.id == session_id)
++        .first()
++    )
++    if not session:
++        raise HTTPException(status_code=404, detail="Session not found")
++    return session
++
++
++# ---------------- Views ----------------
++
++@router.get("/missed")
++def missed_checkouts(
++    month: str | None = Query(default=None, description="YYYY-MM"),
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(require_admin),
++):
++    """Days where someone checked in but never checked out."""
++    start, end = parse_month(month)
++    summaries = load_day_summaries(db, None, start, end, now_local())
++    employees = {e.id: e for e in db.query(models.Employee).all()}
++
++    rows = []
++    for (employee_id, day), summary in summaries.items():
++        if not summary["missed_checkout"]:
++            continue
++        emp = employees.get(employee_id)
++        rows.append(
++            {
++                "employee_id": employee_id,
++                "employee_code": emp.employee_id if emp else None,
++                "name": f"{emp.first_name} {emp.last_name}" if emp else "Unknown",
++                "work_date": day,
++                "first_check_in": summary["first_check_in"],
++                "worked_hours": summary["worked_hours"],
++                "session_count": summary["session_count"],
++            }
++        )
++    rows.sort(key=lambda r: (r["work_date"], r["name"]), reverse=True)
++    return {"month": month_label(start), "rows": rows}
++
++
++@router.get("/employee/{employee_id}")
++def employee_month(
++    employee_id: int,
++    month: str | None = Query(default=None, description="YYYY-MM"),
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(require_admin),
++):
++    employee = get_employee_or_404(db, employee_id)
++    start, end = parse_month(month)
++
++    summaries = load_day_summaries(db, employee_id, start, end, now_local())
++    days = sorted(summaries.values(), key=lambda d: d["work_date"], reverse=True)
++    corrected = corrected_dates(db, employee_id, start, end)
++    for d in days:
++        d["corrected"] = d["work_date"] in corrected
++
++    finalized = (
++        db.query(models.Payslip)
++        .filter(
++            models.Payslip.employee_id == employee_id,
++            models.Payslip.month == month_label(start),
++            models.Payslip.status == "Finalized",
++        )
++        .first()
++        is not None
++    )
++
++    return {
++        "employee": {
++            "id": employee.id,
++            "employee_code": employee.employee_id,
++            "name": f"{employee.first_name} {employee.last_name}",
++        },
++        "month": month_label(start),
++        "payroll_finalized": finalized,
++        "days": days,
++    }
++
++
++@router.get("/corrections")
++def list_corrections(
++    employee_id: int | None = Query(default=None),
++    month: str | None = Query(default=None, description="YYYY-MM"),
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(require_admin),
++):
++    start, end = parse_month(month)
++    query = db.query(models.AttendanceCorrection).filter(
++        models.AttendanceCorrection.work_date >= start,
++        models.AttendanceCorrection.work_date <= end,
++    )
++    if employee_id is not None:
++        query = query.filter(models.AttendanceCorrection.employee_id == employee_id)
++    rows = query.order_by(models.AttendanceCorrection.id.desc()).limit(200).all()
++
++    user_ids = {r.corrected_by for r in rows}
++    users = (
++        {u.id: u.name for u in db.query(models.User).filter(models.User.id.in_(user_ids))}
++        if user_ids
++        else {}
++    )
++    employees = {e.id: e for e in db.query(models.Employee).all()}
++
++    result = []
++    for r in rows:
++        emp = employees.get(r.employee_id)
++        result.append(
++            {
++                "id": r.id,
++                "employee_id": r.employee_id,
++                "employee_name": f"{emp.first_name} {emp.last_name}" if emp else "Unknown",
++                "work_date": r.work_date,
++                "action": r.action,
++                "before": json.loads(r.before_data) if r.before_data else None,
++                "after": json.loads(r.after_data) if r.after_data else None,
++                "reason": r.reason,
++                "corrected_by": users.get(r.corrected_by, "Unknown"),
++                "created_at": r.created_at.isoformat() + "Z",
++            }
++        )
++    return result
++
++
++# ---------------- Changes ----------------
++
++@router.post("/sessions")
++def add_session(
++    body: SessionCreate,
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(require_admin),
++):
++    reason = clean_reason(body.reason)
++    get_employee_or_404(db, body.employee_id)
++    ensure_month_open(db, body.employee_id, body.work_date)
++    start, end = validate_times(
++        db, body.employee_id, body.work_date, body.check_in, body.check_out, body.work_mode, None
++    )
++
++    session = models.AttendanceSession(
++        employee_id=body.employee_id,
++        work_date=body.work_date,
++        check_in=start,
++        check_out=end,
++        work_mode=body.work_mode,
++    )
++    db.add(session)
++    db.flush()
++    log_correction(
++        db, current_user, body.employee_id, body.work_date, session.id,
++        "added", None, snapshot(session), reason,
++    )
++    db.commit()
++    return {"message": "Session added", "session_id": session.id}
++
++
++@router.put("/sessions/{session_id}")
++def edit_session(
++    session_id: int,
++    body: SessionUpdate,
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(require_admin),
++):
++    reason = clean_reason(body.reason)
++    session = get_session_or_404(db, session_id)
++    ensure_month_open(db, session.employee_id, session.work_date)
++    start, end = validate_times(
++        db, session.employee_id, session.work_date, body.check_in, body.check_out,
++        body.work_mode, session.id,
++    )
++
++    before = snapshot(session)
++    session.check_in = start
++    session.check_out = end
++    session.work_mode = body.work_mode
++    after = snapshot(session)
++
++    if before == after:
++        raise HTTPException(status_code=422, detail="Nothing was changed")
++
++    log_correction(
++        db, current_user, session.employee_id, session.work_date, session.id,
++        "edited", before, after, reason,
++    )
++    db.commit()
++    return {"message": "Session updated"}
++
++
++@router.delete("/sessions/{session_id}")
++def delete_session(
++    session_id: int,
++    reason: str = Query(..., max_length=300),
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(require_admin),
++):
++    reason = clean_reason(reason)
++    session = get_session_or_404(db, session_id)
++    ensure_month_open(db, session.employee_id, session.work_date)
++
++    log_correction(
++        db, current_user, session.employee_id, session.work_date, session.id,
++        "deleted", snapshot(session), None, reason,
++    )
++    db.delete(session)
++    db.commit()
++    return {"message": "Session deleted"}
+diff --git a/backend/app/main.py b/backend/app/main.py
+index 69a50c8..399fafe 100644
+--- a/backend/app/main.py
++++ b/backend/app/main.py
+@@ -11,6 +11,7 @@ from sqlalchemy import text
+ from app.database import engine, Base, get_db
+ from app import models, schemas
+ from app.attendance import router as attendance_router
++from app.attendance_admin import router as attendance_admin_router
+ from app.payroll import router as payroll_router
+ from app.engage import router as engage_router
+ from app.hiring import router as hiring_router
+@@ -34,6 +35,7 @@ seed_default_leave_types()
+ 
+ app = FastAPI(title="HRMS API")
+ app.include_router(attendance_router)
++app.include_router(attendance_admin_router)
+ app.include_router(payroll_router)
+ app.include_router(engage_router)
+ app.include_router(hiring_router)
+diff --git a/backend/app/models.py b/backend/app/models.py
+index 025e9ba..6fafe6b 100644
+--- a/backend/app/models.py
++++ b/backend/app/models.py
+@@ -258,3 +258,19 @@ class JobApplication(Base):
+     hr_notes = Column(String(1000), nullable=True)
+     created_at = Column(DateTime, default=datetime.utcnow)
+     updated_at = Column(DateTime, default=datetime.utcnow)
++
++
++class AttendanceCorrection(Base):
++    """Audit trail of every change HR makes to attendance."""
++    __tablename__ = "attendance_corrections"
++
++    id = Column(Integer, primary_key=True, index=True)
++    employee_id = Column(Integer, ForeignKey("employees.id"), nullable=False, index=True)
++    work_date = Column(Date, nullable=False, index=True)
++    session_id = Column(Integer, nullable=True)  # no FK: the session may be deleted
++    action = Column(String(20), nullable=False)  # added / edited / deleted
++    before_data = Column(String(500), nullable=True)  # JSON
++    after_data = Column(String(500), nullable=True)  # JSON
++    reason = Column(String(300), nullable=False)
++    corrected_by = Column(Integer, ForeignKey("users.id"), nullable=False)
++    created_at = Column(DateTime, default=datetime.utcnow)
+diff --git a/frontend/src/pages/admin/AttendanceCorrections.tsx b/frontend/src/pages/admin/AttendanceCorrections.tsx
+new file mode 100644
+index 0000000..615cd4d
+--- /dev/null
++++ b/frontend/src/pages/admin/AttendanceCorrections.tsx
+@@ -0,0 +1,457 @@
++import { useEffect, useState } from "react";
++import StatusPill from "../../components/StatusPill";
++import {
++  addSession,
++  deleteSession,
++  editSession,
++  getCorrections,
++  getEmployeeMonth,
++  getMissedCheckouts,
++} from "../../services/AttendanceApi";
++import { getDirectory } from "../../services/DirectoryApi";
++import type {
++  AttendanceSession,
++  Correction,
++  DaySummary,
++  EmployeeMonthResponse,
++  MissedRow,
++  SessionSnapshot,
++} from "../../types/Attendance";
++import type { DirectoryPerson } from "../../types/Directory";
++import { formatHours, formatMinutes } from "../../utils/format";
++import { timeAgo } from "../../utils/time";
++
++interface Props {
++  token: string;
++}
++
++type Modal =
++  | { mode: "add"; date: string }
++  | { mode: "edit"; session: AttendanceSession; date: string }
++  | { mode: "delete"; session: AttendanceSession; date: string }
++  | null;
++
++function currentMonth() {
++  const now = new Date();
++  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
++}
++
++function today() {
++  const now = new Date();
++  return `${currentMonth()}-${String(now.getDate()).padStart(2, "0")}`;
++}
++
++const hhmm = (iso: string | null) => (iso ? iso.slice(11, 16) : "");
++
++function describe(snapshot: SessionSnapshot | null) {
++  if (!snapshot) return "—";
++  return `${snapshot.check_in} → ${snapshot.check_out ?? "no check-out"} (${snapshot.work_mode})`;
++}
++
++function EditorModal({
++  modal,
++  employeeId,
++  token,
++  onClose,
++  onDone,
++}: {
++  modal: NonNullable<Modal>;
++  employeeId: number;
++  token: string;
++  onClose: () => void;
++  onDone: (message: string) => void;
++}) {
++  const existing = modal.mode === "add" ? null : modal.session;
++  const [date, setDate] = useState(modal.date);
++  const [checkIn, setCheckIn] = useState(existing ? hhmm(existing.check_in) : "09:00");
++  const [checkOut, setCheckOut] = useState(existing ? hhmm(existing.check_out) : "17:00");
++  const [workMode, setWorkMode] = useState(existing?.work_mode ?? "Office");
++  const [reason, setReason] = useState("");
++  const [error, setError] = useState("");
++  const [busy, setBusy] = useState(false);
++
++  async function save() {
++    setBusy(true);
++    setError("");
++    try {
++      if (modal.mode === "add") {
++        await addSession(token, {
++          employee_id: employeeId,
++          work_date: date,
++          check_in: checkIn,
++          check_out: checkOut,
++          work_mode: workMode,
++          reason,
++        });
++        onDone("Session added.");
++      } else if (modal.mode === "edit") {
++        await editSession(token, modal.session.id, {
++          check_in: checkIn,
++          check_out: checkOut === "" ? null : checkOut,
++          work_mode: workMode,
++          reason,
++        });
++        onDone("Session updated.");
++      } else {
++        await deleteSession(token, modal.session.id, reason);
++        onDone("Session deleted.");
++      }
++    } catch (e) {
++      setError(e instanceof Error ? e.message : "Could not save the correction");
++    } finally {
++      setBusy(false);
++    }
++  }
++
++  const title =
++    modal.mode === "add" ? "Add a session" : modal.mode === "edit" ? "Edit session" : "Delete session";
++
++  return (
++    <div className="modal-backdrop">
++      <div className="employee-form">
++        <div className="form-heading">
++          <div>
++            <h2>{title}</h2>
++            <p>Every correction is recorded with your name and reason.</p>
++          </div>
++          <button className="close-button" onClick={onClose}>×</button>
++        </div>
++
++        {error && <p className="error-message">{error}</p>}
++
++        <div className="form-grid">
++          {modal.mode !== "delete" && (
++            <>
++              <label>
++                Date
++                <input
++                  type="date"
++                  value={date}
++                  max={today()}
++                  disabled={modal.mode === "edit"}
++                  onChange={(e) => setDate(e.target.value)}
++                />
++              </label>
++              <label>
++                Work mode
++                <select value={workMode} onChange={(e) => setWorkMode(e.target.value)}>
++                  <option value="Office">Office</option>
++                  <option value="WFH">Home (WFH)</option>
++                </select>
++              </label>
++              <label>
++                Check in
++                <input type="time" value={checkIn} onChange={(e) => setCheckIn(e.target.value)} />
++              </label>
++              <label>
++                Check out
++                <input type="time" value={checkOut} onChange={(e) => setCheckOut(e.target.value)} />
++              </label>
++            </>
++          )}
++          {modal.mode === "delete" && existing && (
++            <p style={{ gridColumn: "1 / -1", margin: 0, fontSize: 13 }}>
++              Delete the session {hhmm(existing.check_in)} → {hhmm(existing.check_out) || "no check-out"} on{" "}
++              {modal.date}?
++            </p>
++          )}
++          <label style={{ gridColumn: "1 / -1" }}>
++            Reason (required)
++            <textarea
++              rows={2}
++              value={reason}
++              maxLength={300}
++              placeholder="e.g. Employee confirmed she left at 5 pm"
++              onChange={(e) => setReason(e.target.value)}
++            />
++          </label>
++        </div>
++
++        <div className="form-actions">
++          <button className="secondary-button" onClick={onClose}>Cancel</button>
++          <button
++            className={modal.mode === "delete" ? "reject-button" : "primary-button"}
++            disabled={busy || reason.trim().length < 3}
++            onClick={save}
++          >
++            {modal.mode === "delete" ? "Delete session" : "Save correction"}
++          </button>
++        </div>
++      </div>
++    </div>
++  );
++}
++
++export default function AttendanceCorrections({ token }: Props) {
++  const [month, setMonth] = useState(currentMonth());
++  const [people, setPeople] = useState<DirectoryPerson[]>([]);
++  const [missed, setMissed] = useState<MissedRow[]>([]);
++  const [employeeId, setEmployeeId] = useState("");
++  const [loaded, setLoaded] = useState<{ employeeId: string; month: string; data: EmployeeMonthResponse; log: Correction[] } | null>(null);
++  const [modal, setModal] = useState<Modal>(null);
++  const [message, setMessage] = useState("");
++  const [notice, setNotice] = useState("");
++  const [reloadKey, setReloadKey] = useState(0);
++
++  useEffect(() => {
++    let active = true;
++    getDirectory(token)
++      .then((data) => active && setPeople(data))
++      .catch(() => undefined);
++    return () => {
++      active = false;
++    };
++  }, [token]);
++
++  useEffect(() => {
++    let active = true;
++    getMissedCheckouts(token, month)
++      .then((data) => active && setMissed(data.rows))
++      .catch((error) => {
++        if (active) setMessage(error instanceof Error ? error.message : "Could not load missed check-outs");
++      });
++    return () => {
++      active = false;
++    };
++  }, [token, month, reloadKey]);
++
++  useEffect(() => {
++    if (!employeeId) return;
++    let active = true;
++    Promise.all([
++      getEmployeeMonth(token, Number(employeeId), month),
++      getCorrections(token, Number(employeeId), month),
++    ])
++      .then(([data, log]) => active && setLoaded({ employeeId, month, data, log }))
++      .catch((error) => {
++        if (active) setMessage(error instanceof Error ? error.message : "Could not load attendance");
++      });
++    return () => {
++      active = false;
++    };
++  }, [token, employeeId, month, reloadKey]);
++
++  const view = loaded && loaded.employeeId === employeeId && loaded.month === month ? loaded : null;
++  const locked = view?.data.payroll_finalized ?? false;
++
++  function done(text: string) {
++    setModal(null);
++    setNotice(text);
++    setMessage("");
++    setReloadKey((key) => key + 1);
++  }
++
++  function renderSessions(day: DaySummary) {
++    return day.sessions.map((session) => (
++      <div key={session.id} style={{ marginBottom: 4 }}>
++        {hhmm(session.check_in)} → {session.check_out ? hhmm(session.check_out) : <em>no check-out</em>}{" "}
++        <small>({session.work_mode})</small>{" "}
++        {!locked && (
++          <>
++            <button className="link-button" onClick={() => setModal({ mode: "edit", session, date: day.work_date })}>
++              Edit
++            </button>{" "}
++            <button
++              className="link-button danger"
++              onClick={() => setModal({ mode: "delete", session, date: day.work_date })}
++            >
++              Delete
++            </button>
++          </>
++        )}
++      </div>
++    ));
++  }
++
++  return (
++    <>
++      <div className="tab-row">
++        <input
++          type="month"
++          value={month}
++          onChange={(e) => e.target.value && setMonth(e.target.value)}
++        />
++        <select value={employeeId} onChange={(e) => setEmployeeId(e.target.value)}>
++          <option value="">Choose an employee to correct…</option>
++          {people.map((person) => (
++            <option key={person.id} value={person.id}>
++              {person.name} · {person.employee_code}
++            </option>
++          ))}
++        </select>
++        {employeeId && !locked && (
++          <button className="primary-button" onClick={() => setModal({ mode: "add", date: today() })}>
++            + Add attendance
++          </button>
++        )}
++      </div>
++
++      {message && <p className="error-message">{message}</p>}
++      {notice && <p className="notice">{notice}</p>}
++
++      <div className="employee-panel">
++        <div className="panel-heading">
++          <div>
++            <h2>Needs attention</h2>
++            <p>Days where someone checked in but never checked out. They count as loss of pay until fixed.</p>
++          </div>
++        </div>
++        {missed.length === 0 ? (
++          <p className="muted">No missed check-outs this month. 🎉</p>
++        ) : (
++          <div className="table-wrap">
++            <table>
++              <thead>
++                <tr>
++                  <th>EMPLOYEE</th>
++                  <th>DATE</th>
++                  <th>CHECKED IN</th>
++                  <th>WORKED SO FAR</th>
++                  <th />
++                </tr>
++              </thead>
++              <tbody>
++                {missed.map((row) => (
++                  <tr key={`${row.employee_id}-${row.work_date}`}>
++                    <td>
++                      <strong>{row.name}</strong>
++                      <br />
++                      <small>{row.employee_code}</small>
++                    </td>
++                    <td>{row.work_date}</td>
++                    <td>{hhmm(row.first_check_in)}</td>
++                    <td>{formatHours(row.worked_hours)}</td>
++                    <td>
++                      <button className="link-button" onClick={() => setEmployeeId(String(row.employee_id))}>
++                        Fix
++                      </button>
++                    </td>
++                  </tr>
++                ))}
++              </tbody>
++            </table>
++          </div>
++        )}
++      </div>
++
++      {view && (
++        <>
++          <div className="employee-panel" style={{ marginTop: 20 }}>
++            <div className="panel-heading">
++              <div>
++                <h2>{view.data.employee.name}</h2>
++                <p>{view.data.employee.employee_code} · {view.data.month}</p>
++              </div>
++            </div>
++
++            {locked && (
++              <div className="warning-box">
++                Payroll for this month is finalized, so attendance is locked. Reopen the month in Payroll
++                to make corrections.
++              </div>
++            )}
++
++            <div className="table-wrap">
++              <table>
++                <thead>
++                  <tr>
++                    <th>DATE</th>
++                    <th>SESSIONS</th>
++                    <th>WORKED</th>
++                    <th>BREAKS</th>
++                    <th />
++                  </tr>
++                </thead>
++                <tbody>
++                  {view.data.days.map((day) => (
++                    <tr key={day.work_date}>
++                      <td>
++                        {day.work_date}
++                        <br />
++                        {day.missed_checkout && <span className="pill pill-red">Missed check-out</span>}
++                        {day.corrected && <span className="pill pill-blue">Corrected</span>}
++                      </td>
++                      <td>{renderSessions(day)}</td>
++                      <td>{formatHours(day.worked_hours)}</td>
++                      <td>{formatMinutes(day.break_minutes)}</td>
++                      <td>
++                        {!locked && (
++                          <button className="link-button" onClick={() => setModal({ mode: "add", date: day.work_date })}>
++                            + Session
++                          </button>
++                        )}
++                      </td>
++                    </tr>
++                  ))}
++                  {view.data.days.length === 0 && (
++                    <tr>
++                      <td colSpan={5}>No attendance recorded this month. Use “Add attendance”.</td>
++                    </tr>
++                  )}
++                </tbody>
++              </table>
++            </div>
++          </div>
++
++          <div className="employee-panel" style={{ marginTop: 20 }}>
++            <div className="panel-heading">
++              <div>
++                <h2>Correction history</h2>
++                <p>Every change HR made to this employee's attendance this month.</p>
++              </div>
++            </div>
++            <div className="table-wrap">
++              <table>
++                <thead>
++                  <tr>
++                    <th>WHEN</th>
++                    <th>DAY</th>
++                    <th>ACTION</th>
++                    <th>CHANGE</th>
++                    <th>REASON</th>
++                    <th>BY</th>
++                  </tr>
++                </thead>
++                <tbody>
++                  {view.log.map((entry) => (
++                    <tr key={entry.id}>
++                      <td>{timeAgo(entry.created_at)}</td>
++                      <td>{entry.work_date}</td>
++                      <td>
++                        <StatusPill value={entry.action === "deleted" ? "Rejected" : entry.action === "added" ? "Approved" : "Pending"} />{" "}
++                        <small>{entry.action}</small>
++                      </td>
++                      <td>
++                        <small>
++                          {describe(entry.before)} → {describe(entry.after)}
++                        </small>
++                      </td>
++                      <td>{entry.reason}</td>
++                      <td>{entry.corrected_by}</td>
++                    </tr>
++                  ))}
++                  {view.log.length === 0 && (
++                    <tr>
++                      <td colSpan={6}>No corrections yet.</td>
++                    </tr>
++                  )}
++                </tbody>
++              </table>
++            </div>
++          </div>
++        </>
++      )}
++
++      {modal && employeeId && (
++        <EditorModal
++          key={`${modal.mode}-${"session" in modal ? modal.session.id : modal.date}`}
++          modal={modal}
++          employeeId={Number(employeeId)}
++          token={token}
++          onClose={() => setModal(null)}
++          onDone={done}
++        />
++      )}
++    </>
++  );
++}
+diff --git a/frontend/src/pages/admin/AttendanceOverview.tsx b/frontend/src/pages/admin/AttendanceOverview.tsx
+index ad920a4..3086dc6 100644
+--- a/frontend/src/pages/admin/AttendanceOverview.tsx
++++ b/frontend/src/pages/admin/AttendanceOverview.tsx
+@@ -1,6 +1,7 @@
+ import { useEffect, useState } from "react";
+ import { getDailyAttendance, getMonthlySummary } from "../../services/AttendanceApi";
+ import type { DailyResponse, SummaryResponse } from "../../types/Attendance";
++import AttendanceCorrections from "./AttendanceCorrections";
+ import { formatHours, formatMinutes, formatTime } from "../../utils/format";
+ 
+ interface Props {
+@@ -17,7 +18,7 @@ function todayString() {
+ }
+ 
+ export default function AttendanceOverview({ token }: Props) {
+-  const [tab, setTab] = useState<"daily" | "monthly">("daily");
++  const [tab, setTab] = useState<"daily" | "monthly" | "corrections">("daily");
+   const [day, setDay] = useState(todayString());
+   const [month, setMonth] = useState(todayString().slice(0, 7));
+   const [daily, setDaily] = useState<DailyResponse | null>(null);
+@@ -25,6 +26,7 @@ export default function AttendanceOverview({ token }: Props) {
+   const [message, setMessage] = useState("");
+ 
+   useEffect(() => {
++    if (tab === "corrections") return;
+     let active = true;
+ 
+     const load =
+@@ -68,7 +70,13 @@ export default function AttendanceOverview({ token }: Props) {
+         >
+           Monthly summary
+         </button>
+-        {tab === "daily" ? (
++        <button
++          className={tab === "corrections" ? "primary-button" : "secondary-button"}
++          onClick={() => setTab("corrections")}
++        >
++          Corrections
++        </button>
++        {tab === "corrections" ? null : tab === "daily" ? (
+           <input
+             type="date"
+             value={day}
+@@ -83,7 +91,9 @@ export default function AttendanceOverview({ token }: Props) {
+         )}
+       </div>
+ 
+-      {message && <p className="error-message">{message}</p>}
++      {tab === "corrections" && <AttendanceCorrections token={token} />}
++
++      {message && tab !== "corrections" && <p className="error-message">{message}</p>}
+ 
+       {tab === "daily" && daily && (
+         <div className="employee-panel">
+diff --git a/frontend/src/pages/employee/Attendance.tsx b/frontend/src/pages/employee/Attendance.tsx
+index e3154a7..4320d59 100644
+--- a/frontend/src/pages/employee/Attendance.tsx
++++ b/frontend/src/pages/employee/Attendance.tsx
+@@ -186,7 +186,17 @@ export default function Attendance({ token }: Props) {
+                 <tbody>
+                   {history.days.map((day) => (
+                     <tr key={day.work_date}>
+-                      <td>{day.work_date}</td>
++                      <td>
++                        {day.work_date}
++                        {day.corrected && (
++                          <>
++                            {" "}
++                            <span className="pill pill-blue" title="HR updated this day's attendance">
++                              Corrected by HR
++                            </span>
++                          </>
++                        )}
++                      </td>
+                       <td>{formatTime(day.first_check_in)}</td>
+                       <td>
+                         {day.missed_checkout ? (
+diff --git a/frontend/src/services/AttendanceApi.ts b/frontend/src/services/AttendanceApi.ts
+index 2247b31..a3af7c2 100644
+--- a/frontend/src/services/AttendanceApi.ts
++++ b/frontend/src/services/AttendanceApi.ts
+@@ -28,3 +28,49 @@ export function getDailyAttendance(token: string, day: string) {
+ export function getMonthlySummary(token: string, month: string) {
+   return request(`/attendance/summary?month=${month}`, token);
+ }
++
++// HR corrections
++export function getMissedCheckouts(token: string, month: string) {
++  return request(`/attendance/admin/missed?month=${month}`, token);
++}
++
++export function getEmployeeMonth(token: string, employeeId: number, month: string) {
++  return request(`/attendance/admin/employee/${employeeId}?month=${month}`, token);
++}
++
++export function getCorrections(token: string, employeeId: number, month: string) {
++  return request(`/attendance/admin/corrections?employee_id=${employeeId}&month=${month}`, token);
++}
++
++export function addSession(
++  token: string,
++  body: {
++    employee_id: number;
++    work_date: string;
++    check_in: string;
++    check_out: string;
++    work_mode: string;
++    reason: string;
++  },
++) {
++  return request("/attendance/admin/sessions", token, { method: "POST", body: JSON.stringify(body) });
++}
++
++export function editSession(
++  token: string,
++  sessionId: number,
++  body: { check_in: string; check_out: string | null; work_mode: string; reason: string },
++) {
++  return request(`/attendance/admin/sessions/${sessionId}`, token, {
++    method: "PUT",
++    body: JSON.stringify(body),
++  });
++}
++
++export function deleteSession(token: string, sessionId: number, reason: string) {
++  return request(
++    `/attendance/admin/sessions/${sessionId}?reason=${encodeURIComponent(reason)}`,
++    token,
++    { method: "DELETE" },
++  );
++}
+diff --git a/frontend/src/types/Attendance.ts b/frontend/src/types/Attendance.ts
+index 9523f0c..5c15fee 100644
+--- a/frontend/src/types/Attendance.ts
++++ b/frontend/src/types/Attendance.ts
+@@ -16,6 +16,7 @@ export interface DaySummary {
+   work_mode?: string;
+   working_now?: boolean;
+   missed_checkout?: boolean;
++  corrected?: boolean;
+   sessions: AttendanceSession[];
+ }
+ 
+@@ -69,3 +70,39 @@ export interface SummaryResponse {
+   month: string;
+   rows: SummaryRow[];
+ }
++
++export interface MissedRow {
++  employee_id: number;
++  employee_code: string | null;
++  name: string;
++  work_date: string;
++  first_check_in: string | null;
++  worked_hours: number;
++  session_count: number;
++}
++
++export interface EmployeeMonthResponse {
++  employee: { id: number; employee_code: string; name: string };
++  month: string;
++  payroll_finalized: boolean;
++  days: DaySummary[];
++}
++
++export interface SessionSnapshot {
++  check_in: string;
++  check_out: string | null;
++  work_mode: string;
++}
++
++export interface Correction {
++  id: number;
++  employee_id: number;
++  employee_name: string;
++  work_date: string;
++  action: "added" | "edited" | "deleted";
++  before: SessionSnapshot | null;
++  after: SessionSnapshot | null;
++  reason: string;
++  corrected_by: string;
++  created_at: string;
++}

@@ -1,0 +1,1824 @@
+diff --git a/.gitignore b/.gitignore
+index 852a29f..f20fbf0 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -17,3 +17,7 @@ frontend/dist/
+ 
+ # IDE
+ .vscode/
++
++# Database backups (contain salaries and password hashes)
++backend/backups/
++backups/
+diff --git a/README.md b/README.md
+index a40a5f1..e0f7919 100644
+--- a/README.md
++++ b/README.md
+@@ -1,32 +1,101 @@
+ # HRMS Platform
+ 
+-An HR Management System built with React (Vite + TypeScript), FastAPI and SQLite.
++An HR management system: employees, attendance, leave, payroll, engagement, hiring and a
++people directory. React (Vite + TypeScript) frontend, FastAPI backend, PostgreSQL or SQLite.
+ 
+-## Backend
++## Quick start (local, SQLite)
+ 
+ ```bash
++# backend
+ cd backend
+-python -m venv venv
+-source venv/bin/activate        # Windows: venv\Scripts\activate
++python -m venv venv && source venv/bin/activate     # Windows: venv\Scripts\activate
+ pip install -r requirements.txt
+-cp .env.example .env            # then set AUTH_SECRET in .env
++cp .env.example .env                                # then set AUTH_SECRET in .env
+ uvicorn app.main:app --reload --port 8000
++
++# frontend (second terminal)
++cd frontend
++npm install
++npm run dev                                         # http://localhost:5173
+ ```
+ 
+-Generate a secret: `python -c "import secrets; print(secrets.token_hex(32))"`
++Generate a secret with `python -c "import secrets; print(secrets.token_hex(32))"`.
+ 
+-Tables are created automatically on startup. To make a registered user an HR Admin:
++Register an account in the app, then make it the HR admin:
+ 
+ ```bash
+-python -m app.create_admin
++cd backend && python -m app.create_admin
+ ```
+ 
+-## Frontend
++## Keeping your data safe: use PostgreSQL
++
++SQLite stores everything in one file (`backend/hrms.db`) that is **not** in git. If your
++Codespace or computer is rebuilt, that file is gone. For real data use a hosted PostgreSQL.
++
++### 1. Create a free database (Neon)
++
++1. Sign up at neon.com and create a project (pick a region close to your users).
++2. In the project dashboard click **Connect**, turn **Connection pooling off** to get the
++   direct connection string, and copy it. It looks like
++   `postgresql://user:password@ep-xxxx.region.aws.neon.tech/neondb?sslmode=require`.
++
++### 2. Give the app the connection string
++
++**Local `.env` file:** set `DATABASE_URL=` to the string above in `backend/.env`.
++
++**GitHub Codespaces (recommended):** store settings as Codespaces secrets so they survive
++a rebuild. GitHub → Settings → Codespaces → Secrets → New secret. Add `DATABASE_URL` and
++`AUTH_SECRET` and give them access to this repository, then rebuild or restart the Codespace.
++The app reads them automatically and no `.env` file is needed.
++
++### 3. Start the app
++
++On first start the app creates all tables in PostgreSQL by itself (using Alembic
++migrations), then adds the default leave types. Nothing else to run.
++
++## Backups
++
++Neon's free plan only keeps a short restore window (about 6 hours), so take your own backups:
+ 
+ ```bash
+-cd frontend
+-npm install
+-npm run dev
++cd backend
++python -m app.backup            # writes backups/hrms-backup-<date-time>.json
+ ```
+ 
+-Runs on http://localhost:5173 and proxies `/api` to the backend on port 8000.
++Download the file and keep it somewhere private. It contains salaries and password hashes
++and is git-ignored. Do this regularly, and always before an upgrade.
++
++Restore into a new, **empty** database (it refuses to touch a database that has data):
++
++```bash
++python -m app.restore backups/hrms-backup-20261217-101500.json
++```
++
++Backups work across database types (SQLite to PostgreSQL and back).
++
++## Changing the database structure (migrations)
++
++When you add or change a column in `backend/app/models.py`, create a migration so the
++PostgreSQL database updates without losing data:
++
++```bash
++cd backend
++alembic revision --autogenerate -m "describe the change"
++# review the new file in backend/alembic/versions/, then restart the app (it applies it)
++```
++
++Always take a backup first. Local SQLite creates new tables automatically but does not
++change existing ones, so delete `hrms.db` there if you change a column.
++
++## Importing employees from a spreadsheet
++
++Sign in as HR admin, open **Import Employees**, download the template, fill it in and upload
++it. Every row is checked first and nothing is saved until you confirm.
++
++## Tests
++
++```bash
++cd backend
++pip install pytest
++pytest
++```
+diff --git a/backend/.env.example b/backend/.env.example
+index 1f735cb..2fd9927 100644
+--- a/backend/.env.example
++++ b/backend/.env.example
+@@ -1,4 +1,8 @@
+-# Copy this file to .env and edit the values
++# Copy this file to .env and edit the values (.env is private and never committed).
++
++# Database. Leave empty to use a local SQLite file (fine for trying things out).
++# For real data use PostgreSQL, for example a free Neon database:
++#   DATABASE_URL=postgresql://user:password@ep-xxxx.region.aws.neon.tech/neondb?sslmode=require
+ DATABASE_URL=sqlite:///./hrms.db
+ 
+ # Required. Generate one with:
+@@ -7,3 +11,6 @@ AUTH_SECRET=
+ 
+ # Company timezone used for attendance dates and times
+ APP_TIMEZONE=Asia/Kolkata
++
++# Weekly off days used by payroll (default: sat,sun)
++# WEEKLY_OFF_DAYS=sat,sun
+diff --git a/backend/alembic.ini b/backend/alembic.ini
+new file mode 100644
+index 0000000..2845371
+--- /dev/null
++++ b/backend/alembic.ini
+@@ -0,0 +1,149 @@
++# A generic, single database configuration.
++
++[alembic]
++# path to migration scripts.
++# this is typically a path given in POSIX (e.g. forward slashes)
++# format, relative to the token %(here)s which refers to the location of this
++# ini file
++script_location = %(here)s/alembic
++
++# template used to generate migration file names; The default value is %%(rev)s_%%(slug)s
++# Uncomment the line below if you want the files to be prepended with date and time
++# see https://alembic.sqlalchemy.org/en/latest/tutorial.html#editing-the-ini-file
++# for all available tokens
++# file_template = %%(year)d_%%(month).2d_%%(day).2d_%%(hour).2d%%(minute).2d-%%(rev)s_%%(slug)s
++# Or organize into date-based subdirectories (requires recursive_version_locations = true)
++# file_template = %%(year)d/%%(month).2d/%%(day).2d_%%(hour).2d%%(minute).2d_%%(second).2d_%%(rev)s_%%(slug)s
++
++# sys.path path, will be prepended to sys.path if present.
++# defaults to the current working directory.  for multiple paths, the path separator
++# is defined by "path_separator" below.
++prepend_sys_path = .
++
++
++# timezone to use when rendering the date within the migration file
++# as well as the filename.
++# If specified, requires the tzdata library which can be installed by adding
++# `alembic[tz]` to the pip requirements.
++# string value is passed to ZoneInfo()
++# leave blank for localtime
++# timezone =
++
++# max length of characters to apply to the "slug" field
++# truncate_slug_length = 40
++
++# set to 'true' to run the environment during
++# the 'revision' command, regardless of autogenerate
++# revision_environment = false
++
++# set to 'true' to allow .pyc and .pyo files without
++# a source .py file to be detected as revisions in the
++# versions/ directory
++# sourceless = false
++
++# version location specification; This defaults
++# to <script_location>/versions.  When using multiple version
++# directories, initial revisions must be specified with --version-path.
++# The path separator used here should be the separator specified by "path_separator"
++# below.
++# version_locations = %(here)s/bar:%(here)s/bat:%(here)s/alembic/versions
++
++# path_separator; This indicates what character is used to split lists of file
++# paths, including version_locations and prepend_sys_path within configparser
++# files such as alembic.ini.
++# The default rendered in new alembic.ini files is "os", which uses os.pathsep
++# to provide os-dependent path splitting.
++#
++# Note that in order to support legacy alembic.ini files, this default does NOT
++# take place if path_separator is not present in alembic.ini.  If this
++# option is omitted entirely, fallback logic is as follows:
++#
++# 1. Parsing of the version_locations option falls back to using the legacy
++#    "version_path_separator" key, which if absent then falls back to the legacy
++#    behavior of splitting on spaces and/or commas.
++# 2. Parsing of the prepend_sys_path option falls back to the legacy
++#    behavior of splitting on spaces, commas, or colons.
++#
++# Valid values for path_separator are:
++#
++# path_separator = :
++# path_separator = ;
++# path_separator = space
++# path_separator = newline
++#
++# Use os.pathsep. Default configuration used for new projects.
++path_separator = os
++
++# set to 'true' to search source files recursively
++# in each "version_locations" directory
++# new in Alembic version 1.10
++# recursive_version_locations = false
++
++# the output encoding used when revision files
++# are written from script.py.mako
++# output_encoding = utf-8
++
++# database URL.  This is consumed by the user-maintained env.py script only.
++# other means of configuring database URLs may be customized within the env.py
++# file.
++sqlalchemy.url =
++
++
++[post_write_hooks]
++# post_write_hooks defines scripts or Python functions that are run
++# on newly generated revision scripts.  See the documentation for further
++# detail and examples
++
++# format using "black" - use the console_scripts runner, against the "black" entrypoint
++# hooks = black
++# black.type = console_scripts
++# black.entrypoint = black
++# black.options = -l 79 REVISION_SCRIPT_FILENAME
++
++# lint with attempts to fix using "ruff" - use the module runner, against the "ruff" module
++# hooks = ruff
++# ruff.type = module
++# ruff.module = ruff
++# ruff.options = check --fix REVISION_SCRIPT_FILENAME
++
++# Alternatively, use the exec runner to execute a binary found on your PATH
++# hooks = ruff
++# ruff.type = exec
++# ruff.executable = ruff
++# ruff.options = check --fix REVISION_SCRIPT_FILENAME
++
++# Logging configuration.  This is also consumed by the user-maintained
++# env.py script only.
++[loggers]
++keys = root,sqlalchemy,alembic
++
++[handlers]
++keys = console
++
++[formatters]
++keys = generic
++
++[logger_root]
++level = WARNING
++handlers = console
++qualname =
++
++[logger_sqlalchemy]
++level = WARNING
++handlers =
++qualname = sqlalchemy.engine
++
++[logger_alembic]
++level = WARN
++handlers =
++qualname = alembic
++
++[handler_console]
++class = StreamHandler
++args = (sys.stderr,)
++level = NOTSET
++formatter = generic
++
++[formatter_generic]
++format = %(levelname)-5.5s [%(name)s] %(message)s
++datefmt = %H:%M:%S
+diff --git a/backend/alembic/README b/backend/alembic/README
+new file mode 100644
+index 0000000..98e4f9c
+--- /dev/null
++++ b/backend/alembic/README
+@@ -0,0 +1 @@
++Generic single-database configuration.
+\ No newline at end of file
+diff --git a/backend/alembic/env.py b/backend/alembic/env.py
+new file mode 100644
+index 0000000..ef3e9ad
+--- /dev/null
++++ b/backend/alembic/env.py
+@@ -0,0 +1,44 @@
++from logging.config import fileConfig
++
++from alembic import context
++from sqlalchemy import engine_from_config, pool
++
++from app import models  # noqa: F401  (registers every table on Base.metadata)
++from app.database import DATABASE_URL, Base
++
++config = context.config
++config.set_main_option("sqlalchemy.url", DATABASE_URL.replace("%", "%%"))
++
++if config.config_file_name is not None:
++    fileConfig(config.config_file_name, disable_existing_loggers=False)
++
++target_metadata = Base.metadata
++
++
++def run_migrations_offline() -> None:
++    context.configure(
++        url=DATABASE_URL,
++        target_metadata=target_metadata,
++        literal_binds=True,
++        dialect_opts={"paramstyle": "named"},
++    )
++    with context.begin_transaction():
++        context.run_migrations()
++
++
++def run_migrations_online() -> None:
++    connectable = engine_from_config(
++        config.get_section(config.config_ini_section, {}),
++        prefix="sqlalchemy.",
++        poolclass=pool.NullPool,
++    )
++    with connectable.connect() as connection:
++        context.configure(connection=connection, target_metadata=target_metadata)
++        with context.begin_transaction():
++            context.run_migrations()
++
++
++if context.is_offline_mode():
++    run_migrations_offline()
++else:
++    run_migrations_online()
+diff --git a/backend/alembic/script.py.mako b/backend/alembic/script.py.mako
+new file mode 100644
+index 0000000..1101630
+--- /dev/null
++++ b/backend/alembic/script.py.mako
+@@ -0,0 +1,28 @@
++"""${message}
++
++Revision ID: ${up_revision}
++Revises: ${down_revision | comma,n}
++Create Date: ${create_date}
++
++"""
++from typing import Sequence, Union
++
++from alembic import op
++import sqlalchemy as sa
++${imports if imports else ""}
++
++# revision identifiers, used by Alembic.
++revision: str = ${repr(up_revision)}
++down_revision: Union[str, Sequence[str], None] = ${repr(down_revision)}
++branch_labels: Union[str, Sequence[str], None] = ${repr(branch_labels)}
++depends_on: Union[str, Sequence[str], None] = ${repr(depends_on)}
++
++
++def upgrade() -> None:
++    """Upgrade schema."""
++    ${upgrades if upgrades else "pass"}
++
++
++def downgrade() -> None:
++    """Downgrade schema."""
++    ${downgrades if downgrades else "pass"}
+diff --git a/backend/alembic/versions/0001_baseline_schema.py b/backend/alembic/versions/0001_baseline_schema.py
+new file mode 100644
+index 0000000..a635788
+--- /dev/null
++++ b/backend/alembic/versions/0001_baseline_schema.py
+@@ -0,0 +1,351 @@
++"""baseline schema
++
++Revision ID: 0001
++Revises: 
++Create Date: 2026-12-17 16:05:42.474352
++
++"""
++from typing import Sequence, Union
++
++from alembic import op
++import sqlalchemy as sa
++
++
++# revision identifiers, used by Alembic.
++revision: str = '0001'
++down_revision: Union[str, Sequence[str], None] = None
++branch_labels: Union[str, Sequence[str], None] = None
++depends_on: Union[str, Sequence[str], None] = None
++
++
++def upgrade() -> None:
++    """Upgrade schema."""
++    # ### commands auto generated by Alembic - please adjust! ###
++    op.create_table('departments',
++    sa.Column('id', sa.Integer(), nullable=False),
++    sa.Column('name', sa.String(length=100), nullable=False),
++    sa.PrimaryKeyConstraint('id'),
++    sa.UniqueConstraint('name')
++    )
++    op.create_index(op.f('ix_departments_id'), 'departments', ['id'], unique=False)
++    op.create_table('holidays',
++    sa.Column('id', sa.Integer(), nullable=False),
++    sa.Column('holiday_date', sa.Date(), nullable=False),
++    sa.Column('name', sa.String(length=150), nullable=False),
++    sa.PrimaryKeyConstraint('id')
++    )
++    op.create_index(op.f('ix_holidays_holiday_date'), 'holidays', ['holiday_date'], unique=True)
++    op.create_index(op.f('ix_holidays_id'), 'holidays', ['id'], unique=False)
++    op.create_table('leave_types',
++    sa.Column('id', sa.Integer(), nullable=False),
++    sa.Column('name', sa.String(length=100), nullable=False),
++    sa.Column('code', sa.String(length=20), nullable=False),
++    sa.Column('annual_allowance', sa.Integer(), nullable=False),
++    sa.Column('carry_forward', sa.Boolean(), nullable=True),
++    sa.Column('max_carry_forward', sa.Integer(), nullable=True),
++    sa.Column('is_paid', sa.Boolean(), nullable=True),
++    sa.Column('requires_document', sa.Boolean(), nullable=True),
++    sa.Column('is_active', sa.Boolean(), nullable=True),
++    sa.PrimaryKeyConstraint('id'),
++    sa.UniqueConstraint('code'),
++    sa.UniqueConstraint('name')
++    )
++    op.create_index(op.f('ix_leave_types_id'), 'leave_types', ['id'], unique=False)
++    op.create_table('users',
++    sa.Column('id', sa.Integer(), nullable=False),
++    sa.Column('name', sa.String(length=100), nullable=False),
++    sa.Column('email', sa.String(length=150), nullable=False),
++    sa.Column('password_hash', sa.String(length=255), nullable=False),
++    sa.Column('role', sa.String(length=20), nullable=False),
++    sa.PrimaryKeyConstraint('id')
++    )
++    op.create_index(op.f('ix_users_email'), 'users', ['email'], unique=True)
++    op.create_index(op.f('ix_users_id'), 'users', ['id'], unique=False)
++    op.create_table('employees',
++    sa.Column('id', sa.Integer(), nullable=False),
++    sa.Column('employee_id', sa.String(length=20), nullable=False),
++    sa.Column('user_id', sa.Integer(), nullable=True),
++    sa.Column('first_name', sa.String(length=100), nullable=False),
++    sa.Column('last_name', sa.String(length=100), nullable=False),
++    sa.Column('email', sa.String(length=150), nullable=False),
++    sa.Column('phone', sa.String(length=20), nullable=True),
++    sa.Column('date_of_birth', sa.Date(), nullable=True),
++    sa.Column('gender', sa.String(length=20), nullable=True),
++    sa.Column('department_id', sa.Integer(), nullable=True),
++    sa.Column('team_lead_user_id', sa.Integer(), nullable=True),
++    sa.Column('designation', sa.String(length=100), nullable=True),
++    sa.Column('joining_date', sa.Date(), nullable=True),
++    sa.Column('employment_type', sa.String(length=30), nullable=True),
++    sa.Column('status', sa.String(length=30), nullable=True),
++    sa.ForeignKeyConstraint(['department_id'], ['departments.id'], ),
++    sa.ForeignKeyConstraint(['team_lead_user_id'], ['users.id'], ),
++    sa.ForeignKeyConstraint(['user_id'], ['users.id'], ),
++    sa.PrimaryKeyConstraint('id'),
++    sa.UniqueConstraint('email'),
++    sa.UniqueConstraint('employee_id'),
++    sa.UniqueConstraint('user_id')
++    )
++    op.create_index(op.f('ix_employees_id'), 'employees', ['id'], unique=False)
++    op.create_table('jobs',
++    sa.Column('id', sa.Integer(), nullable=False),
++    sa.Column('title', sa.String(length=150), nullable=False),
++    sa.Column('department', sa.String(length=100), nullable=True),
++    sa.Column('location', sa.String(length=100), nullable=True),
++    sa.Column('employment_type', sa.String(length=30), nullable=False),
++    sa.Column('experience', sa.String(length=50), nullable=True),
++    sa.Column('openings', sa.Integer(), nullable=False),
++    sa.Column('description', sa.String(length=5000), nullable=False),
++    sa.Column('requirements', sa.String(length=3000), nullable=True),
++    sa.Column('status', sa.String(length=20), nullable=False),
++    sa.Column('posted_by', sa.Integer(), nullable=False),
++    sa.Column('created_at', sa.DateTime(), nullable=True),
++    sa.ForeignKeyConstraint(['posted_by'], ['users.id'], ),
++    sa.PrimaryKeyConstraint('id')
++    )
++    op.create_index(op.f('ix_jobs_id'), 'jobs', ['id'], unique=False)
++    op.create_table('attendance_corrections',
++    sa.Column('id', sa.Integer(), nullable=False),
++    sa.Column('employee_id', sa.Integer(), nullable=False),
++    sa.Column('work_date', sa.Date(), nullable=False),
++    sa.Column('session_id', sa.Integer(), nullable=True),
++    sa.Column('action', sa.String(length=20), nullable=False),
++    sa.Column('before_data', sa.String(length=500), nullable=True),
++    sa.Column('after_data', sa.String(length=500), nullable=True),
++    sa.Column('reason', sa.String(length=300), nullable=False),
++    sa.Column('corrected_by', sa.Integer(), nullable=False),
++    sa.Column('created_at', sa.DateTime(), nullable=True),
++    sa.ForeignKeyConstraint(['corrected_by'], ['users.id'], ),
++    sa.ForeignKeyConstraint(['employee_id'], ['employees.id'], ),
++    sa.PrimaryKeyConstraint('id')
++    )
++    op.create_index(op.f('ix_attendance_corrections_employee_id'), 'attendance_corrections', ['employee_id'], unique=False)
++    op.create_index(op.f('ix_attendance_corrections_id'), 'attendance_corrections', ['id'], unique=False)
++    op.create_index(op.f('ix_attendance_corrections_work_date'), 'attendance_corrections', ['work_date'], unique=False)
++    op.create_table('attendance_sessions',
++    sa.Column('id', sa.Integer(), nullable=False),
++    sa.Column('employee_id', sa.Integer(), nullable=False),
++    sa.Column('work_date', sa.Date(), nullable=False),
++    sa.Column('check_in', sa.DateTime(), nullable=False),
++    sa.Column('check_out', sa.DateTime(), nullable=True),
++    sa.Column('work_mode', sa.String(length=20), nullable=False),
++    sa.ForeignKeyConstraint(['employee_id'], ['employees.id'], ),
++    sa.PrimaryKeyConstraint('id')
++    )
++    op.create_index(op.f('ix_attendance_sessions_employee_id'), 'attendance_sessions', ['employee_id'], unique=False)
++    op.create_index(op.f('ix_attendance_sessions_id'), 'attendance_sessions', ['id'], unique=False)
++    op.create_index(op.f('ix_attendance_sessions_work_date'), 'attendance_sessions', ['work_date'], unique=False)
++    op.create_table('job_applications',
++    sa.Column('id', sa.Integer(), nullable=False),
++    sa.Column('job_id', sa.Integer(), nullable=False),
++    sa.Column('kind', sa.String(length=20), nullable=False),
++    sa.Column('submitted_by_user_id', sa.Integer(), nullable=False),
++    sa.Column('candidate_name', sa.String(length=150), nullable=False),
++    sa.Column('candidate_email', sa.String(length=150), nullable=False),
++    sa.Column('candidate_phone', sa.String(length=30), nullable=True),
++    sa.Column('resume_url', sa.String(length=500), nullable=True),
++    sa.Column('note', sa.String(length=1000), nullable=True),
++    sa.Column('status', sa.String(length=20), nullable=False),
++    sa.Column('hr_notes', sa.String(length=1000), nullable=True),
++    sa.Column('created_at', sa.DateTime(), nullable=True),
++    sa.Column('updated_at', sa.DateTime(), nullable=True),
++    sa.ForeignKeyConstraint(['job_id'], ['jobs.id'], ),
++    sa.ForeignKeyConstraint(['submitted_by_user_id'], ['users.id'], ),
++    sa.PrimaryKeyConstraint('id')
++    )
++    op.create_index(op.f('ix_job_applications_id'), 'job_applications', ['id'], unique=False)
++    op.create_index(op.f('ix_job_applications_job_id'), 'job_applications', ['job_id'], unique=False)
++    op.create_index(op.f('ix_job_applications_submitted_by_user_id'), 'job_applications', ['submitted_by_user_id'], unique=False)
++    op.create_table('leave_applications',
++    sa.Column('id', sa.Integer(), nullable=False),
++    sa.Column('employee_id', sa.Integer(), nullable=False),
++    sa.Column('leave_type_id', sa.Integer(), nullable=False),
++    sa.Column('assigned_team_lead_id', sa.Integer(), nullable=True),
++    sa.Column('start_date', sa.Date(), nullable=False),
++    sa.Column('end_date', sa.Date(), nullable=False),
++    sa.Column('reason', sa.String(length=1000), nullable=False),
++    sa.Column('team_lead_status', sa.String(length=20), nullable=True),
++    sa.Column('team_lead_remarks', sa.String(length=500), nullable=True),
++    sa.Column('hr_status', sa.String(length=20), nullable=True),
++    sa.Column('hr_remarks', sa.String(length=500), nullable=True),
++    sa.Column('status', sa.String(length=20), nullable=True),
++    sa.Column('applied_at', sa.DateTime(), nullable=True),
++    sa.ForeignKeyConstraint(['assigned_team_lead_id'], ['users.id'], ),
++    sa.ForeignKeyConstraint(['employee_id'], ['employees.id'], ),
++    sa.ForeignKeyConstraint(['leave_type_id'], ['leave_types.id'], ),
++    sa.PrimaryKeyConstraint('id')
++    )
++    op.create_index(op.f('ix_leave_applications_id'), 'leave_applications', ['id'], unique=False)
++    op.create_table('payslips',
++    sa.Column('id', sa.Integer(), nullable=False),
++    sa.Column('employee_id', sa.Integer(), nullable=False),
++    sa.Column('month', sa.String(length=7), nullable=False),
++    sa.Column('status', sa.String(length=20), nullable=False),
++    sa.Column('month_days', sa.Integer(), nullable=False),
++    sa.Column('working_days', sa.Integer(), nullable=False),
++    sa.Column('pre_joining_days', sa.Integer(), nullable=False),
++    sa.Column('days_present', sa.Float(), nullable=False),
++    sa.Column('paid_leave_days', sa.Float(), nullable=False),
++    sa.Column('lop_days', sa.Float(), nullable=False),
++    sa.Column('paid_days', sa.Float(), nullable=False),
++    sa.Column('missed_checkouts', sa.Integer(), nullable=False),
++    sa.Column('basic', sa.Float(), nullable=False),
++    sa.Column('hra', sa.Float(), nullable=False),
++    sa.Column('special_allowance', sa.Float(), nullable=False),
++    sa.Column('other_allowance', sa.Float(), nullable=False),
++    sa.Column('other_earnings', sa.Float(), nullable=False),
++    sa.Column('gross_earnings', sa.Float(), nullable=False),
++    sa.Column('pf_wages', sa.Float(), nullable=False),
++    sa.Column('pf_employee', sa.Float(), nullable=False),
++    sa.Column('esi_employee', sa.Float(), nullable=False),
++    sa.Column('professional_tax', sa.Float(), nullable=False),
++    sa.Column('tds', sa.Float(), nullable=False),
++    sa.Column('other_deductions', sa.Float(), nullable=False),
++    sa.Column('total_deductions', sa.Float(), nullable=False),
++    sa.Column('net_pay', sa.Float(), nullable=False),
++    sa.Column('pf_employer', sa.Float(), nullable=False),
++    sa.Column('esi_employer', sa.Float(), nullable=False),
++    sa.Column('lop_override', sa.Float(), nullable=True),
++    sa.Column('remarks', sa.String(length=500), nullable=True),
++    sa.Column('generated_at', sa.DateTime(), nullable=True),
++    sa.Column('finalized_at', sa.DateTime(), nullable=True),
++    sa.ForeignKeyConstraint(['employee_id'], ['employees.id'], ),
++    sa.PrimaryKeyConstraint('id'),
++    sa.UniqueConstraint('employee_id', 'month', name='uq_payslip_employee_month')
++    )
++    op.create_index(op.f('ix_payslips_employee_id'), 'payslips', ['employee_id'], unique=False)
++    op.create_index(op.f('ix_payslips_id'), 'payslips', ['id'], unique=False)
++    op.create_index(op.f('ix_payslips_month'), 'payslips', ['month'], unique=False)
++    op.create_table('posts',
++    sa.Column('id', sa.Integer(), nullable=False),
++    sa.Column('author_id', sa.Integer(), nullable=False),
++    sa.Column('kind', sa.String(length=20), nullable=False),
++    sa.Column('content', sa.String(length=2000), nullable=False),
++    sa.Column('recipient_employee_id', sa.Integer(), nullable=True),
++    sa.Column('badge', sa.String(length=40), nullable=True),
++    sa.Column('created_at', sa.DateTime(), nullable=True),
++    sa.ForeignKeyConstraint(['author_id'], ['users.id'], ),
++    sa.ForeignKeyConstraint(['recipient_employee_id'], ['employees.id'], ),
++    sa.PrimaryKeyConstraint('id')
++    )
++    op.create_index(op.f('ix_posts_author_id'), 'posts', ['author_id'], unique=False)
++    op.create_index(op.f('ix_posts_created_at'), 'posts', ['created_at'], unique=False)
++    op.create_index(op.f('ix_posts_id'), 'posts', ['id'], unique=False)
++    op.create_table('salary_structures',
++    sa.Column('id', sa.Integer(), nullable=False),
++    sa.Column('employee_id', sa.Integer(), nullable=False),
++    sa.Column('basic', sa.Float(), nullable=False),
++    sa.Column('hra', sa.Float(), nullable=False),
++    sa.Column('special_allowance', sa.Float(), nullable=False),
++    sa.Column('other_allowance', sa.Float(), nullable=False),
++    sa.Column('pf_enabled', sa.Boolean(), nullable=False),
++    sa.Column('pf_on_actual_wages', sa.Boolean(), nullable=False),
++    sa.Column('tds_monthly_override', sa.Float(), nullable=True),
++    sa.Column('updated_at', sa.DateTime(), nullable=True),
++    sa.ForeignKeyConstraint(['employee_id'], ['employees.id'], ),
++    sa.PrimaryKeyConstraint('id'),
++    sa.UniqueConstraint('employee_id')
++    )
++    op.create_index(op.f('ix_salary_structures_id'), 'salary_structures', ['id'], unique=False)
++    op.create_table('poll_options',
++    sa.Column('id', sa.Integer(), nullable=False),
++    sa.Column('post_id', sa.Integer(), nullable=False),
++    sa.Column('text', sa.String(length=100), nullable=False),
++    sa.Column('position', sa.Integer(), nullable=False),
++    sa.ForeignKeyConstraint(['post_id'], ['posts.id'], ),
++    sa.PrimaryKeyConstraint('id')
++    )
++    op.create_index(op.f('ix_poll_options_id'), 'poll_options', ['id'], unique=False)
++    op.create_index(op.f('ix_poll_options_post_id'), 'poll_options', ['post_id'], unique=False)
++    op.create_table('post_comments',
++    sa.Column('id', sa.Integer(), nullable=False),
++    sa.Column('post_id', sa.Integer(), nullable=False),
++    sa.Column('author_id', sa.Integer(), nullable=False),
++    sa.Column('content', sa.String(length=1000), nullable=False),
++    sa.Column('created_at', sa.DateTime(), nullable=True),
++    sa.ForeignKeyConstraint(['author_id'], ['users.id'], ),
++    sa.ForeignKeyConstraint(['post_id'], ['posts.id'], ),
++    sa.PrimaryKeyConstraint('id')
++    )
++    op.create_index(op.f('ix_post_comments_id'), 'post_comments', ['id'], unique=False)
++    op.create_index(op.f('ix_post_comments_post_id'), 'post_comments', ['post_id'], unique=False)
++    op.create_table('post_likes',
++    sa.Column('id', sa.Integer(), nullable=False),
++    sa.Column('post_id', sa.Integer(), nullable=False),
++    sa.Column('user_id', sa.Integer(), nullable=False),
++    sa.ForeignKeyConstraint(['post_id'], ['posts.id'], ),
++    sa.ForeignKeyConstraint(['user_id'], ['users.id'], ),
++    sa.PrimaryKeyConstraint('id'),
++    sa.UniqueConstraint('post_id', 'user_id', name='uq_post_like_user')
++    )
++    op.create_index(op.f('ix_post_likes_id'), 'post_likes', ['id'], unique=False)
++    op.create_index(op.f('ix_post_likes_post_id'), 'post_likes', ['post_id'], unique=False)
++    op.create_table('poll_votes',
++    sa.Column('id', sa.Integer(), nullable=False),
++    sa.Column('post_id', sa.Integer(), nullable=False),
++    sa.Column('option_id', sa.Integer(), nullable=False),
++    sa.Column('user_id', sa.Integer(), nullable=False),
++    sa.ForeignKeyConstraint(['option_id'], ['poll_options.id'], ),
++    sa.ForeignKeyConstraint(['post_id'], ['posts.id'], ),
++    sa.ForeignKeyConstraint(['user_id'], ['users.id'], ),
++    sa.PrimaryKeyConstraint('id'),
++    sa.UniqueConstraint('post_id', 'user_id', name='uq_poll_vote_user')
++    )
++    op.create_index(op.f('ix_poll_votes_id'), 'poll_votes', ['id'], unique=False)
++    op.create_index(op.f('ix_poll_votes_post_id'), 'poll_votes', ['post_id'], unique=False)
++    # ### end Alembic commands ###
++
++
++def downgrade() -> None:
++    """Downgrade schema."""
++    # ### commands auto generated by Alembic - please adjust! ###
++    op.drop_index(op.f('ix_poll_votes_post_id'), table_name='poll_votes')
++    op.drop_index(op.f('ix_poll_votes_id'), table_name='poll_votes')
++    op.drop_table('poll_votes')
++    op.drop_index(op.f('ix_post_likes_post_id'), table_name='post_likes')
++    op.drop_index(op.f('ix_post_likes_id'), table_name='post_likes')
++    op.drop_table('post_likes')
++    op.drop_index(op.f('ix_post_comments_post_id'), table_name='post_comments')
++    op.drop_index(op.f('ix_post_comments_id'), table_name='post_comments')
++    op.drop_table('post_comments')
++    op.drop_index(op.f('ix_poll_options_post_id'), table_name='poll_options')
++    op.drop_index(op.f('ix_poll_options_id'), table_name='poll_options')
++    op.drop_table('poll_options')
++    op.drop_index(op.f('ix_salary_structures_id'), table_name='salary_structures')
++    op.drop_table('salary_structures')
++    op.drop_index(op.f('ix_posts_id'), table_name='posts')
++    op.drop_index(op.f('ix_posts_created_at'), table_name='posts')
++    op.drop_index(op.f('ix_posts_author_id'), table_name='posts')
++    op.drop_table('posts')
++    op.drop_index(op.f('ix_payslips_month'), table_name='payslips')
++    op.drop_index(op.f('ix_payslips_id'), table_name='payslips')
++    op.drop_index(op.f('ix_payslips_employee_id'), table_name='payslips')
++    op.drop_table('payslips')
++    op.drop_index(op.f('ix_leave_applications_id'), table_name='leave_applications')
++    op.drop_table('leave_applications')
++    op.drop_index(op.f('ix_job_applications_submitted_by_user_id'), table_name='job_applications')
++    op.drop_index(op.f('ix_job_applications_job_id'), table_name='job_applications')
++    op.drop_index(op.f('ix_job_applications_id'), table_name='job_applications')
++    op.drop_table('job_applications')
++    op.drop_index(op.f('ix_attendance_sessions_work_date'), table_name='attendance_sessions')
++    op.drop_index(op.f('ix_attendance_sessions_id'), table_name='attendance_sessions')
++    op.drop_index(op.f('ix_attendance_sessions_employee_id'), table_name='attendance_sessions')
++    op.drop_table('attendance_sessions')
++    op.drop_index(op.f('ix_attendance_corrections_work_date'), table_name='attendance_corrections')
++    op.drop_index(op.f('ix_attendance_corrections_id'), table_name='attendance_corrections')
++    op.drop_index(op.f('ix_attendance_corrections_employee_id'), table_name='attendance_corrections')
++    op.drop_table('attendance_corrections')
++    op.drop_index(op.f('ix_jobs_id'), table_name='jobs')
++    op.drop_table('jobs')
++    op.drop_index(op.f('ix_employees_id'), table_name='employees')
++    op.drop_table('employees')
++    op.drop_index(op.f('ix_users_id'), table_name='users')
++    op.drop_index(op.f('ix_users_email'), table_name='users')
++    op.drop_table('users')
++    op.drop_index(op.f('ix_leave_types_id'), table_name='leave_types')
++    op.drop_table('leave_types')
++    op.drop_index(op.f('ix_holidays_id'), table_name='holidays')
++    op.drop_index(op.f('ix_holidays_holiday_date'), table_name='holidays')
++    op.drop_table('holidays')
++    op.drop_index(op.f('ix_departments_id'), table_name='departments')
++    op.drop_table('departments')
++    # ### end Alembic commands ###
+diff --git a/backend/app/backup.py b/backend/app/backup.py
+new file mode 100644
+index 0000000..462b1c6
+--- /dev/null
++++ b/backend/app/backup.py
+@@ -0,0 +1,64 @@
++"""Back up the whole database to one JSON file.
++
++    python -m app.backup
++
++Writes backend/backups/hrms-backup-<date-time>.json. The file contains everything,
++including salaries and password hashes, so keep it somewhere private. It is git-ignored.
++Works with both SQLite and PostgreSQL, and a backup from one can be restored into the other.
++"""
++import json
++import os
++import sys
++from datetime import date, datetime
++from pathlib import Path
++
++from sqlalchemy import select
++
++from app.database import DATABASE_URL, IS_SQLITE, engine
++from app.migrate import BACKEND_DIR, Base
++
++BACKUP_DIR = BACKEND_DIR / "backups"
++FORMAT_VERSION = 1
++
++
++def _encode(value):
++    if isinstance(value, (datetime, date)):
++        return value.isoformat()
++    return value
++
++
++def create_backup(out_dir: Path = BACKUP_DIR) -> tuple[Path, dict[str, int]]:
++    tables: dict[str, list[dict]] = {}
++    with engine.connect() as conn:
++        for table in Base.metadata.sorted_tables:
++            rows = conn.execute(select(table)).mappings().all()
++            tables[table.name] = [{k: _encode(v) for k, v in row.items()} for row in rows]
++
++    payload = {
++        "format": FORMAT_VERSION,
++        "created_at": datetime.utcnow().isoformat() + "Z",
++        "database": "sqlite" if IS_SQLITE else "postgresql",
++        "tables": tables,
++    }
++
++    out_dir.mkdir(parents=True, exist_ok=True)
++    path = out_dir / f"hrms-backup-{datetime.now():%Y%m%d-%H%M%S}.json"
++    path.write_text(json.dumps(payload, indent=1), encoding="utf-8")
++    os.chmod(path, 0o600)
++    return path, {name: len(rows) for name, rows in tables.items()}
++
++
++def main() -> None:
++    target = DATABASE_URL.split("@")[-1] if "@" in DATABASE_URL else DATABASE_URL
++    print(f"Backing up database: {target}")
++    path, counts = create_backup()
++    total = sum(counts.values())
++    print(f"Saved {total} rows from {sum(1 for c in counts.values() if c)} tables to:\n  {path}")
++    print(
++        "\nThis file contains salaries and password hashes. Download it and keep it private."
++        "\nRestore it into an empty database with:  python -m app.restore <file>"
++    )
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/backend/app/database.py b/backend/app/database.py
+index d4cd044..5545dc9 100644
+--- a/backend/app/database.py
++++ b/backend/app/database.py
+@@ -1,29 +1,46 @@
+ import os
+ from pathlib import Path
++
+ from dotenv import load_dotenv
+ from sqlalchemy import create_engine
+-from sqlalchemy.orm import sessionmaker, declarative_base
++from sqlalchemy.orm import declarative_base, sessionmaker
+ 
+ load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+ 
+-DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./hrms.db")
+ 
+-if DATABASE_URL.startswith("sqlite"):
++def normalize_database_url(url: str) -> str:
++    """Accept the URLs hosting providers hand out (postgres:// or postgresql://)
++    and make SQLAlchemy use the modern psycopg driver."""
++    url = url.strip()
++    if url.startswith("postgres://"):
++        return "postgresql+psycopg://" + url[len("postgres://"):]
++    if url.startswith("postgresql://"):
++        return "postgresql+psycopg://" + url[len("postgresql://"):]
++    return url
++
++
++DATABASE_URL = normalize_database_url(os.getenv("DATABASE_URL", "sqlite:///./hrms.db"))
++IS_SQLITE = DATABASE_URL.startswith("sqlite")
++
++if IS_SQLITE:
++    engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False})
++else:
++    # pool_pre_ping: hosted databases (like Neon) close idle connections, so test
++    # each connection before using it instead of failing the first request.
++    # prepare_threshold=None: do not use server-side prepared statements, which break
++    # behind connection poolers such as Neon's pooled connection string.
+     engine = create_engine(
+         DATABASE_URL,
+-        connect_args={"check_same_thread": False}
++        pool_pre_ping=True,
++        pool_recycle=300,
++        connect_args={"prepare_threshold": None},
+     )
+-else:
+-    engine = create_engine(DATABASE_URL)
+ 
+-SessionLocal = sessionmaker(
+-    autocommit=False,
+-    autoflush=False,
+-    bind=engine
+-)
++SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+ 
+ Base = declarative_base()
+ 
++
+ def get_db():
+     db = SessionLocal()
+     try:
+diff --git a/backend/app/employee_import.py b/backend/app/employee_import.py
+new file mode 100644
+index 0000000..f53213b
+--- /dev/null
++++ b/backend/app/employee_import.py
+@@ -0,0 +1,225 @@
++"""Bulk-create employees from a spreadsheet (CSV). The browser reads the file and sends
++the rows here: first as a dry run that only reports problems, then for real."""
++import re
++from datetime import date, datetime
++from uuid import uuid4
++
++from fastapi import APIRouter, Depends
++from pydantic import BaseModel, Field
++from sqlalchemy import func
++from sqlalchemy.exc import IntegrityError
++from sqlalchemy.orm import Session
++
++from app import models
++from app.attendance import require_admin
++from app.database import get_db
++
++router = APIRouter(tags=["Employee import"])
++
++MAX_ROWS = 500
++EMPLOYMENT_TYPES = ["Full-time", "Part-time", "Contract", "Internship"]
++EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
++DATE_FORMATS = ["%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y"]
++
++
++class ImportRow(BaseModel):
++    employee_id: str | None = None
++    first_name: str | None = None
++    last_name: str | None = None
++    email: str | None = None
++    phone: str | None = None
++    date_of_birth: str | None = None
++    gender: str | None = None
++    department: str | None = None
++    designation: str | None = None
++    joining_date: str | None = None
++    employment_type: str | None = None
++
++
++class ImportRequest(BaseModel):
++    rows: list[ImportRow] = Field(max_length=MAX_ROWS)
++    dry_run: bool = True
++
++
++def blank(value: str | None) -> str | None:
++    value = (value or "").strip()
++    return value or None
++
++
++def parse_date(value: str, label: str, errors: list[str]) -> date | None:
++    for fmt in DATE_FORMATS:
++        try:
++            return datetime.strptime(value, fmt).date()
++        except ValueError:
++            continue
++    errors.append(f"{label} “{value}” is not a valid date (use YYYY-MM-DD)")
++    return None
++
++
++def validate_row(
++    raw: ImportRow,
++    existing_emails: set[str],
++    existing_codes: set[str],
++    seen_emails: set[str],
++    seen_codes: set[str],
++    departments: dict[str, str],
++) -> tuple[dict | None, list[str]]:
++    errors: list[str] = []
++    out: dict = {}
++
++    first = blank(raw.first_name)
++    last = blank(raw.last_name)
++    if not first:
++        errors.append("First name is required")
++    if not last:
++        errors.append("Last name is required")
++    for label, value, limit in (("First name", first, 100), ("Last name", last, 100)):
++        if value and len(value) > limit:
++            errors.append(f"{label} is longer than {limit} characters")
++    out["first_name"], out["last_name"] = first, last
++
++    email = (blank(raw.email) or "").lower()
++    if not email:
++        errors.append("Email is required")
++    elif not EMAIL_PATTERN.match(email) or len(email) > 150:
++        errors.append(f"Email “{email}” is not valid")
++    elif email in existing_emails:
++        errors.append(f"Email {email} already belongs to an employee")
++    elif email in seen_emails:
++        errors.append(f"Email {email} appears more than once in this file")
++    out["email"] = email
++    if email:
++        seen_emails.add(email)
++
++    code = blank(raw.employee_id)
++    if code:
++        if len(code) > 20:
++            errors.append("Employee ID is longer than 20 characters")
++        elif code.lower() in existing_codes:
++            errors.append(f"Employee ID {code} already exists")
++        elif code.lower() in seen_codes:
++            errors.append(f"Employee ID {code} appears more than once in this file")
++        seen_codes.add(code.lower())
++    out["employee_id"] = code
++
++    phone = blank(raw.phone)
++    if phone and len(phone) > 20:
++        errors.append("Phone is longer than 20 characters")
++    out["phone"] = phone
++
++    gender = blank(raw.gender)
++    if gender:
++        gender = gender.title()
++        if len(gender) > 20:
++            errors.append("Gender is longer than 20 characters")
++    out["gender"] = gender
++
++    designation = blank(raw.designation)
++    if designation and len(designation) > 100:
++        errors.append("Designation is longer than 100 characters")
++    out["designation"] = designation
++
++    dob = blank(raw.date_of_birth)
++    out["date_of_birth"] = None
++    if dob:
++        parsed = parse_date(dob, "Date of birth", errors)
++        if parsed and parsed >= date.today():
++            errors.append("Date of birth must be in the past")
++        out["date_of_birth"] = parsed
++
++    joined = blank(raw.joining_date)
++    out["joining_date"] = parse_date(joined, "Joining date", errors) if joined else None
++
++    emp_type = blank(raw.employment_type)
++    if emp_type:
++        match = next((t for t in EMPLOYMENT_TYPES if t.lower() == emp_type.lower()), None)
++        if match is None:
++            errors.append(f"Employment type must be one of: {', '.join(EMPLOYMENT_TYPES)}")
++        out["employment_type"] = match
++    else:
++        out["employment_type"] = "Full-time"
++
++    dept = blank(raw.department)
++    if dept and len(dept) > 100:
++        errors.append("Department is longer than 100 characters")
++    out["department"] = dept
++
++    return (None if errors else out), errors
++
++
++@router.post("/employees/import")
++def import_employees(
++    body: ImportRequest,
++    db: Session = Depends(get_db),
++    current_user: models.User = Depends(require_admin),
++):
++    existing_emails = {e.lower() for (e,) in db.query(models.Employee.email).all()}
++    existing_codes = {c.lower() for (c,) in db.query(models.Employee.employee_id).all()}
++    departments = {d.name.lower(): d.name for d in db.query(models.Department).all()}
++
++    seen_emails: set[str] = set()
++    seen_codes: set[str] = set()
++    valid: list[dict] = []
++    problems: list[dict] = []
++
++    for index, raw in enumerate(body.rows):
++        cleaned, errors = validate_row(
++            raw, existing_emails, existing_codes, seen_emails, seen_codes, departments
++        )
++        if errors:
++            # Row 1 of the spreadsheet is the header, so data starts at row 2
++            problems.append({"row": index + 2, "message": "; ".join(errors)})
++        else:
++            valid.append(cleaned)
++
++    new_departments = sorted(
++        {
++            row["department"]
++            for row in valid
++            if row["department"] and row["department"].lower() not in departments
++        },
++        key=str.lower,
++    )
++
++    result = {
++        "total": len(body.rows),
++        "valid": len(valid),
++        "errors": problems,
++        "new_departments": new_departments,
++        "dry_run": body.dry_run,
++        "imported": 0,
++    }
++
++    if body.dry_run or problems or not valid:
++        return result
++
++    try:
++        department_ids = {name.lower(): dept_id for name, dept_id in
++                          db.query(models.Department.name, models.Department.id).all()}
++        for name in new_departments:
++            department = models.Department(name=name)
++            db.add(department)
++            db.flush()
++            department_ids[name.lower()] = department.id
++
++        for row in valid:
++            dept_name = row.pop("department")
++            code = row.pop("employee_id") or f"EMP-{uuid4().hex[:8].upper()}"
++            db.add(
++                models.Employee(
++                    employee_id=code,
++                    department_id=department_ids.get(dept_name.lower()) if dept_name else None,
++                    status="Active",
++                    **row,
++                )
++            )
++        db.commit()
++    except IntegrityError:
++        db.rollback()
++        result["errors"] = [
++            {"row": 0, "message": "Someone else added employees at the same time. Please try again."}
++        ]
++        return result
++
++    result["imported"] = len(valid)
++    return result
+diff --git a/backend/app/main.py b/backend/app/main.py
+index 399fafe..72e7d4e 100644
+--- a/backend/app/main.py
++++ b/backend/app/main.py
+@@ -16,6 +16,8 @@ from app.payroll import router as payroll_router
+ from app.engage import router as engage_router
+ from app.hiring import router as hiring_router
+ from app.directory import router as directory_router
++from app.employee_import import router as employee_import_router
++from app.migrate import ensure_schema
+ from app.leave_extras import (
+     router as leave_extras_router,
+     enrich_leave_applications,
+@@ -30,7 +32,7 @@ from app.auth import (
+ )
+ 
+ # Create database tables
+-Base.metadata.create_all(bind=engine)
++ensure_schema()
+ seed_default_leave_types()
+ 
+ app = FastAPI(title="HRMS API")
+@@ -40,6 +42,7 @@ app.include_router(payroll_router)
+ app.include_router(engage_router)
+ app.include_router(hiring_router)
+ app.include_router(directory_router)
++app.include_router(employee_import_router)
+ app.include_router(leave_extras_router)
+ def require_admin(
+     current_user: models.User = Depends(get_current_user),
+diff --git a/backend/app/migrate.py b/backend/app/migrate.py
+new file mode 100644
+index 0000000..6705ea8
+--- /dev/null
++++ b/backend/app/migrate.py
+@@ -0,0 +1,29 @@
++"""Create or update the database schema.
++
++SQLite (local development): tables are created directly from the models.
++PostgreSQL: Alembic migrations are applied, so existing data is never lost when
++the models change.
++"""
++from pathlib import Path
++
++from alembic import command
++from alembic.config import Config
++
++from app import models  # noqa: F401  (registers every table on Base.metadata)
++from app.database import IS_SQLITE, Base, DATABASE_URL, engine
++
++BACKEND_DIR = Path(__file__).resolve().parents[1]
++
++
++def alembic_config() -> Config:
++    config = Config(str(BACKEND_DIR / "alembic.ini"))
++    config.set_main_option("script_location", str(BACKEND_DIR / "alembic"))
++    config.set_main_option("sqlalchemy.url", DATABASE_URL.replace("%", "%%"))
++    return config
++
++
++def ensure_schema() -> None:
++    if IS_SQLITE:
++        Base.metadata.create_all(bind=engine)
++    else:
++        command.upgrade(alembic_config(), "head")
+diff --git a/backend/app/restore.py b/backend/app/restore.py
+new file mode 100644
+index 0000000..de6463b
+--- /dev/null
++++ b/backend/app/restore.py
+@@ -0,0 +1,91 @@
++"""Restore a backup made by `python -m app.backup` into an EMPTY database.
++
++    python -m app.restore backups/hrms-backup-20261217-101500.json
++
++For safety it refuses to run if the database already contains any data.
++"""
++import json
++import sys
++from datetime import date, datetime
++from pathlib import Path
++
++from sqlalchemy import Boolean, Date, DateTime, func, select, text
++
++from app.database import IS_SQLITE, engine
++from app.migrate import Base, ensure_schema
++from app.backup import FORMAT_VERSION
++
++
++def _decode(column, value):
++    if value is None:
++        return None
++    if isinstance(column.type, DateTime):
++        return datetime.fromisoformat(value.replace("Z", ""))
++    if isinstance(column.type, Date):
++        return date.fromisoformat(value)
++    if isinstance(column.type, Boolean):
++        return bool(value)
++    return value
++
++
++def restore_backup(path: Path) -> dict[str, int]:
++    payload = json.loads(Path(path).read_text(encoding="utf-8"))
++    if payload.get("format") != FORMAT_VERSION:
++        raise RuntimeError("This backup file is not in a format this version can read")
++
++    ensure_schema()  # creates tables only; default data is not seeded here
++
++    restored: dict[str, int] = {}
++    with engine.begin() as conn:
++        for table in Base.metadata.sorted_tables:
++            if conn.execute(select(func.count()).select_from(table)).scalar():
++                raise RuntimeError(
++                    f"The database is not empty (table '{table.name}' has data). "
++                    "Restore only into a new, empty database."
++                )
++
++        known = set(payload["tables"]) - {t.name for t in Base.metadata.sorted_tables}
++        if known:
++            print(f"Note: ignoring tables this version does not have: {', '.join(sorted(known))}")
++
++        for table in Base.metadata.sorted_tables:
++            rows = payload["tables"].get(table.name, [])
++            if not rows:
++                continue
++            columns = {c.name: c for c in table.columns}
++            prepared = [
++                {name: _decode(columns[name], value) for name, value in row.items() if name in columns}
++                for row in rows
++            ]
++            conn.execute(table.insert(), prepared)
++            restored[table.name] = len(prepared)
++
++        if not IS_SQLITE:
++            # Inserted rows carry their own ids, so move each id counter past the highest one
++            for table in Base.metadata.sorted_tables:
++                if "id" in table.columns and table.name in restored:
++                    conn.execute(
++                        text(
++                            f'SELECT setval(pg_get_serial_sequence(\'"{table.name}"\', \'id\'), '
++                            f'(SELECT MAX(id) FROM "{table.name}"))'
++                        )
++                    )
++    return restored
++
++
++def main() -> None:
++    if len(sys.argv) != 2:
++        print("Usage: python -m app.restore <backup-file.json>")
++        sys.exit(1)
++    try:
++        restored = restore_backup(Path(sys.argv[1]))
++    except RuntimeError as error:
++        print(f"Restore stopped: {error}")
++        sys.exit(1)
++    print(f"Restored {sum(restored.values())} rows into {len(restored)} tables.")
++    for name, count in restored.items():
++        print(f"  {name}: {count}")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/backend/app/schemas.py b/backend/app/schemas.py
+index aae98c4..7a7d5e1 100644
+--- a/backend/app/schemas.py
++++ b/backend/app/schemas.py
+@@ -1,11 +1,11 @@
+ from datetime import date, datetime
+-from pydantic import BaseModel, ConfigDict
++from pydantic import BaseModel, ConfigDict, Field
+ 
+ 
+ class AuthRegister(BaseModel):
+-    name: str
+-    email: str
+-    password: str
++    name: str = Field(max_length=100)
++    email: str = Field(max_length=150)
++    password: str = Field(max_length=128)
+ 
+ 
+ class AuthLogin(BaseModel):
+@@ -29,35 +29,35 @@ class UserResponse(BaseModel):
+ 
+ 
+ class EmployeeCreate(BaseModel):
+-    first_name: str
+-    last_name: str
+-    email: str
+-    phone: str | None = None
++    first_name: str = Field(max_length=100)
++    last_name: str = Field(max_length=100)
++    email: str = Field(max_length=150)
++    phone: str | None = Field(default=None, max_length=20)
+     date_of_birth: date | None = None
+-    gender: str | None = None
++    gender: str | None = Field(default=None, max_length=20)
+     department_id: int | None = None
+-    designation: str | None = None
++    designation: str | None = Field(default=None, max_length=100)
+     joining_date: date | None = None
+-    employment_type: str | None = "Full-time"
++    employment_type: str | None = Field(default="Full-time", max_length=30)
+ 
+ 
+ class EmployeeUpdate(BaseModel):
+-    first_name: str | None = None
+-    last_name: str | None = None
+-    email: str | None = None
+-    phone: str | None = None
++    first_name: str | None = Field(default=None, max_length=100)
++    last_name: str | None = Field(default=None, max_length=100)
++    email: str | None = Field(default=None, max_length=150)
++    phone: str | None = Field(default=None, max_length=20)
+     date_of_birth: date | None = None
+-    gender: str | None = None
++    gender: str | None = Field(default=None, max_length=20)
+     department_id: int | None = None
+-    designation: str | None = None
++    designation: str | None = Field(default=None, max_length=100)
+     joining_date: date | None = None
+-    employment_type: str | None = None
+-    status: str | None = None
++    employment_type: str | None = Field(default=None, max_length=30)
++    status: str | None = Field(default=None, max_length=30)
+ 
+ class EmployeeSelfUpdate(BaseModel):
+-    phone: str | None = None
++    phone: str | None = Field(default=None, max_length=20)
+     date_of_birth: date | None = None
+-    gender: str | None = None
++    gender: str | None = Field(default=None, max_length=20)
+ 
+ 
+ class EmployeeResponse(BaseModel):
+@@ -79,11 +79,11 @@ class EmployeeResponse(BaseModel):
+ 
+ 
+ class DepartmentCreate(BaseModel):
+-    name: str
++    name: str = Field(max_length=100)
+ 
+ 
+ class DepartmentUpdate(BaseModel):
+-    name: str | None = None
++    name: str | None = Field(default=None, max_length=100)
+ 
+ 
+ class DepartmentResponse(BaseModel):
+@@ -97,8 +97,8 @@ class DepartmentResponse(BaseModel):
+ 
+ 
+ class LeaveTypeCreate(BaseModel):
+-    name: str
+-    code: str
++    name: str = Field(max_length=100)
++    code: str = Field(max_length=20)
+     annual_allowance: int = 0
+     carry_forward: bool = False
+     max_carry_forward: int = 0
+@@ -124,12 +124,12 @@ class LeaveApplicationCreate(BaseModel):
+     leave_type_id: int
+     start_date: date
+     end_date: date
+-    reason: str
++    reason: str = Field(max_length=1000)
+ 
+ 
+ class LeaveReview(BaseModel):
+     decision: str
+-    remarks: str | None = None
++    remarks: str | None = Field(default=None, max_length=500)
+ 
+ 
+ class LeaveApplicationResponse(BaseModel):
+@@ -156,7 +156,7 @@ class LeaveApplicationResponse(BaseModel):
+     reviewer_name: str | None = None
+ 
+ class LeaveTypeUpdate(BaseModel):
+-    name: str | None = None
++    name: str | None = Field(default=None, max_length=100)
+     annual_allowance: int | None = None
+     carry_forward: bool | None = None
+     max_carry_forward: int | None = None
+diff --git a/backend/requirements.txt b/backend/requirements.txt
+index e93779a..687c1ae 100644
+--- a/backend/requirements.txt
++++ b/backend/requirements.txt
+@@ -4,3 +4,5 @@ sqlalchemy>=2.0,<3.0
+ pydantic>=2.6,<3.0
+ python-dotenv>=1.0,<2.0
+ tzdata>=2024.1
++psycopg[binary]>=3.2
++alembic>=1.13
+diff --git a/frontend/src/App.tsx b/frontend/src/App.tsx
+index 59b3ad5..328f939 100644
+--- a/frontend/src/App.tsx
++++ b/frontend/src/App.tsx
+@@ -14,6 +14,7 @@ import Directory from "./pages/employee/Directory";
+ import Hiring from "./pages/admin/Hiring";
+ import LeaveTypes from "./pages/admin/LeaveTypes";
+ import ReportingLines from "./pages/admin/ReportingLines";
++import ImportEmployees from "./pages/admin/ImportEmployees";
+ import { getLeaveReviewQueue } from "./services/LeaveApi";
+ 
+ type AuthUser = {
+@@ -779,6 +780,12 @@ if (currentUser.role.toLowerCase() !== "admin") {
+         >
+           ⇅ <span>Reporting Lines</span>
+         </div>
++        <div
++          className={`nav-item ${activePage === "import-employees" ? "selected" : ""}`}
++          onClick={() => setActivePage("import-employees")}
++        >
++          ⇪ <span>Import Employees</span>
++        </div>
+         <div
+           className={`nav-item ${activePage === "payroll" ? "selected" : ""}`}
+           onClick={() => setActivePage("payroll")}
+@@ -837,6 +844,8 @@ if (currentUser.role.toLowerCase() !== "admin") {
+   <LeaveTypes token={token!} />
+ ) : activePage === "reporting-lines" ? (
+   <ReportingLines token={token!} />
++) : activePage === "import-employees" ? (
++  <ImportEmployees token={token!} />
+ ) : activePage === "leave-approvals" ? (
+   <LeaveApprovals token={token!} />
+ ) : activePage === "departments" ? (
+diff --git a/frontend/src/pages/admin/ImportEmployees.tsx b/frontend/src/pages/admin/ImportEmployees.tsx
+new file mode 100644
+index 0000000..55ec21a
+--- /dev/null
++++ b/frontend/src/pages/admin/ImportEmployees.tsx
+@@ -0,0 +1,205 @@
++import { useState } from "react";
++import { importEmployees } from "../../services/ImportApi";
++import type { ImportResult } from "../../services/ImportApi";
++import { parseEmployeeCsv, TEMPLATE_CSV } from "../../utils/csv";
++
++interface Props {
++  token: string;
++}
++
++const MAX_ROWS = 500;
++
++export default function ImportEmployees({ token }: Props) {
++  const [fileName, setFileName] = useState("");
++  const [rows, setRows] = useState<Record<string, string>[]>([]);
++  const [ignored, setIgnored] = useState<string[]>([]);
++  const [preview, setPreview] = useState<ImportResult | null>(null);
++  const [busy, setBusy] = useState(false);
++  const [message, setMessage] = useState("");
++  const [notice, setNotice] = useState("");
++  const [inputKey, setInputKey] = useState(0);
++
++  function reset() {
++    setFileName("");
++    setRows([]);
++    setIgnored([]);
++    setPreview(null);
++    setInputKey((key) => key + 1);
++  }
++
++  function downloadTemplate() {
++    const blob = new Blob([TEMPLATE_CSV], { type: "text/csv;charset=utf-8" });
++    const url = URL.createObjectURL(blob);
++    const link = document.createElement("a");
++    link.href = url;
++    link.download = "employee-import-template.csv";
++    link.click();
++    URL.revokeObjectURL(url);
++  }
++
++  async function handleFile(event: React.ChangeEvent<HTMLInputElement>) {
++    const file = event.target.files?.[0];
++    setMessage("");
++    setNotice("");
++    setPreview(null);
++    if (!file) return;
++
++    const parsed = parseEmployeeCsv(await file.text());
++    setFileName(file.name);
++    setIgnored(parsed.ignoredColumns);
++
++    if (parsed.missingColumns.length > 0) {
++      setRows([]);
++      setMessage(
++        `The file is missing required column(s): ${parsed.missingColumns.join(", ")}. ` +
++          "Download the template to see the expected columns.",
++      );
++      return;
++    }
++    if (parsed.rows.length === 0) {
++      setRows([]);
++      setMessage("The file has no employee rows.");
++      return;
++    }
++    if (parsed.rows.length > MAX_ROWS) {
++      setRows([]);
++      setMessage(`The file has ${parsed.rows.length} rows. Please import at most ${MAX_ROWS} at a time.`);
++      return;
++    }
++
++    setRows(parsed.rows);
++    setBusy(true);
++    try {
++      setPreview(await importEmployees(token, parsed.rows, true));
++    } catch (error) {
++      setMessage(error instanceof Error ? error.message : "Could not check the file");
++    } finally {
++      setBusy(false);
++    }
++  }
++
++  async function runImport() {
++    setBusy(true);
++    setMessage("");
++    try {
++      const result = await importEmployees(token, rows, false);
++      if (result.imported > 0) {
++        setNotice(
++          `${result.imported} employee${result.imported === 1 ? "" : "s"} imported. ` +
++            "They can now register with their email, and you can link their accounts under Employees.",
++        );
++        reset();
++      } else {
++        setPreview(result);
++        setMessage("Nothing was imported. Please fix the problems below and try again.");
++      }
++    } catch (error) {
++      setMessage(error instanceof Error ? error.message : "Import failed");
++    } finally {
++      setBusy(false);
++    }
++  }
++
++  const problems = preview?.errors ?? [];
++  const canImport = preview !== null && problems.length === 0 && preview.valid > 0 && !busy;
++
++  return (
++    <section className="content-section">
++      <div className="page-header">
++        <div>
++          <span className="breadcrumb">Workspace / Employees</span>
++          <h1>Import Employees</h1>
++          <p>Add many employees at once from a spreadsheet instead of typing each one.</p>
++        </div>
++      </div>
++
++      {message && <p className="error-message">{message}</p>}
++      {notice && <p className="notice">{notice}</p>}
++
++      <div className="employee-panel">
++        <h2>1. Get the template</h2>
++        <p className="muted">
++          Fill it in Excel or Google Sheets and save as <strong>CSV</strong>. Required: first name, last
++          name, email. Dates are best as YYYY-MM-DD (DD/MM/YYYY also works). Leave employee_id empty to
++          generate one automatically, or use your existing employee codes.
++        </p>
++        <button className="secondary-button" onClick={downloadTemplate}>
++          Download template
++        </button>
++      </div>
++
++      <div className="employee-panel" style={{ marginTop: 20 }}>
++        <h2>2. Upload your file</h2>
++        <p className="muted">We check every row first. Nothing is saved until you confirm.</p>
++        <input key={inputKey} type="file" accept=".csv,text/csv" onChange={handleFile} disabled={busy} />
++        {fileName && (
++          <p className="muted">
++            {fileName} · {rows.length} row{rows.length === 1 ? "" : "s"} read
++          </p>
++        )}
++        {ignored.length > 0 && (
++          <div className="warning-box">
++            These columns are not used and were ignored: {ignored.join(", ")}
++          </div>
++        )}
++      </div>
++
++      {preview && (
++        <div className="employee-panel" style={{ marginTop: 20 }}>
++          <h2>3. Check and import</h2>
++          <p>
++            <strong>{preview.valid}</strong> of <strong>{preview.total}</strong> rows are ready
++            {problems.length > 0 && (
++              <>
++                {" "}
++                · <span style={{ color: "#bd4242" }}>{problems.length} with problems</span>
++              </>
++            )}
++          </p>
++
++          {preview.new_departments.length > 0 && problems.length === 0 && (
++            <p className="muted">
++              These departments don't exist yet and will be created: {preview.new_departments.join(", ")}
++            </p>
++          )}
++
++          {problems.length > 0 && (
++            <>
++              <p className="muted">
++                Fix these rows in your spreadsheet and upload it again. Row numbers match your spreadsheet
++                (row 1 is the header).
++              </p>
++              <div className="table-wrap">
++                <table>
++                  <thead>
++                    <tr>
++                      <th>ROW</th>
++                      <th>PROBLEM</th>
++                    </tr>
++                  </thead>
++                  <tbody>
++                    {problems.map((problem) => (
++                      <tr key={`${problem.row}-${problem.message}`}>
++                        <td>{problem.row || "—"}</td>
++                        <td>{problem.message}</td>
++                      </tr>
++                    ))}
++                  </tbody>
++                </table>
++              </div>
++            </>
++          )}
++
++          <div className="tab-row" style={{ marginBottom: 0 }}>
++            <button className="primary-button" disabled={!canImport} onClick={runImport}>
++              {busy ? "Working…" : `Import ${preview.valid} employee${preview.valid === 1 ? "" : "s"}`}
++            </button>
++            <button className="secondary-button" onClick={reset} disabled={busy}>
++              Start over
++            </button>
++          </div>
++        </div>
++      )}
++    </section>
++  );
++}
+diff --git a/frontend/src/services/ImportApi.ts b/frontend/src/services/ImportApi.ts
+new file mode 100644
+index 0000000..cbc101f
+--- /dev/null
++++ b/frontend/src/services/ImportApi.ts
+@@ -0,0 +1,21 @@
++import { request } from "./http";
++
++export interface ImportResult {
++  total: number;
++  valid: number;
++  errors: { row: number; message: string }[];
++  new_departments: string[];
++  dry_run: boolean;
++  imported: number;
++}
++
++export function importEmployees(
++  token: string,
++  rows: Record<string, string>[],
++  dryRun: boolean,
++): Promise<ImportResult> {
++  return request("/employees/import", token, {
++    method: "POST",
++    body: JSON.stringify({ rows, dry_run: dryRun }),
++  });
++}
+diff --git a/frontend/src/utils/csv.ts b/frontend/src/utils/csv.ts
+new file mode 100644
+index 0000000..cfca517
+--- /dev/null
++++ b/frontend/src/utils/csv.ts
+@@ -0,0 +1,133 @@
++export interface ParsedCsv {
++  rows: Record<string, string>[];
++  ignoredColumns: string[];
++  missingColumns: string[];
++}
++
++export const EMPLOYEE_COLUMNS = [
++  "employee_id",
++  "first_name",
++  "last_name",
++  "email",
++  "phone",
++  "date_of_birth",
++  "gender",
++  "department",
++  "designation",
++  "joining_date",
++  "employment_type",
++] as const;
++
++const REQUIRED = ["first_name", "last_name", "email"];
++
++// Common header names from other HR systems and spreadsheets
++const ALIASES: Record<string, string> = {
++  employee_code: "employee_id",
++  emp_id: "employee_id",
++  emp_code: "employee_id",
++  employee_no: "employee_id",
++  employee_number: "employee_id",
++  first: "first_name",
++  firstname: "first_name",
++  last: "last_name",
++  lastname: "last_name",
++  surname: "last_name",
++  email_id: "email",
++  e_mail: "email",
++  mail: "email",
++  work_email: "email",
++  mobile: "phone",
++  mobile_number: "phone",
++  phone_number: "phone",
++  contact: "phone",
++  contact_number: "phone",
++  dob: "date_of_birth",
++  birth_date: "date_of_birth",
++  birthday: "date_of_birth",
++  doj: "joining_date",
++  date_of_joining: "joining_date",
++  join_date: "joining_date",
++  joining: "joining_date",
++  dept: "department",
++  role: "designation",
++  title: "designation",
++  job_title: "designation",
++  position: "designation",
++  type: "employment_type",
++  employee_type: "employment_type",
++};
++
++function normalizeHeader(header: string) {
++  const key = header
++    .replace(/^\uFEFF/, "")
++    .trim()
++    .toLowerCase()
++    .replace(/[\s-]+/g, "_")
++    .replace(/[^a-z0-9_]/g, "");
++  return ALIASES[key] ?? key;
++}
++
++/** Minimal CSV reader: quoted fields, "" escapes, commas and line breaks inside quotes. */
++export function readCsvTable(text: string): string[][] {
++  const table: string[][] = [];
++  let row: string[] = [];
++  let field = "";
++  let inQuotes = false;
++
++  for (let i = 0; i < text.length; i++) {
++    const char = text[i];
++    if (inQuotes) {
++      if (char === '"' && text[i + 1] === '"') {
++        field += '"';
++        i++;
++      } else if (char === '"') {
++        inQuotes = false;
++      } else {
++        field += char;
++      }
++    } else if (char === '"') {
++      inQuotes = true;
++    } else if (char === ",") {
++      row.push(field);
++      field = "";
++    } else if (char === "\n" || char === "\r") {
++      if (char === "\r" && text[i + 1] === "\n") i++;
++      row.push(field);
++      table.push(row);
++      row = [];
++      field = "";
++    } else {
++      field += char;
++    }
++  }
++  if (field !== "" || row.length > 0) {
++    row.push(field);
++    table.push(row);
++  }
++  return table.filter((r) => r.some((cell) => cell.trim() !== ""));
++}
++
++export function parseEmployeeCsv(text: string): ParsedCsv {
++  const table = readCsvTable(text);
++  if (table.length === 0) return { rows: [], ignoredColumns: [], missingColumns: REQUIRED };
++
++  const headers = table[0].map(normalizeHeader);
++  const known = new Set<string>(EMPLOYEE_COLUMNS);
++  const ignoredColumns = table[0].filter((_, i) => !known.has(headers[i]) && headers[i] !== "");
++  const missingColumns = REQUIRED.filter((column) => !headers.includes(column));
++
++  const rows = table.slice(1).map((cells) => {
++    const record: Record<string, string> = {};
++    headers.forEach((header, i) => {
++      if (known.has(header) && !(header in record)) record[header] = (cells[i] ?? "").trim();
++    });
++    return record;
++  });
++
++  return { rows, ignoredColumns, missingColumns };
++}
++
++export const TEMPLATE_CSV =
++  "employee_id,first_name,last_name,email,phone,date_of_birth,gender,department,designation,joining_date,employment_type\n" +
++  ",Asha,Rao,asha.rao@yourcompany.com,9876543210,1995-03-12,Female,Engineering,Software Engineer,2024-06-01,Full-time\n" +
++  "EMP-1002,Ravi,Kumar,ravi.kumar@yourcompany.com,9123456780,1990-11-25,Male,Finance,Accountant,2023-01-15,Full-time\n";

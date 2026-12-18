@@ -16,6 +16,8 @@ from app.payroll import router as payroll_router
 from app.engage import router as engage_router
 from app.hiring import router as hiring_router
 from app.directory import router as directory_router
+from app.employee_import import router as employee_import_router
+from app.migrate import ensure_schema
 from app.leave_extras import (
     router as leave_extras_router,
     enrich_leave_applications,
@@ -30,7 +32,7 @@ from app.auth import (
 )
 
 # Create database tables
-Base.metadata.create_all(bind=engine)
+ensure_schema()
 seed_default_leave_types()
 
 app = FastAPI(title="HRMS API")
@@ -40,6 +42,7 @@ app.include_router(payroll_router)
 app.include_router(engage_router)
 app.include_router(hiring_router)
 app.include_router(directory_router)
+app.include_router(employee_import_router)
 app.include_router(leave_extras_router)
 def require_admin(
     current_user: models.User = Depends(get_current_user),

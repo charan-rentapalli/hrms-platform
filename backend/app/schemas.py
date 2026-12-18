@@ -1,11 +1,11 @@
 from datetime import date, datetime
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class AuthRegister(BaseModel):
-    name: str
-    email: str
-    password: str
+    name: str = Field(max_length=100)
+    email: str = Field(max_length=150)
+    password: str = Field(max_length=128)
 
 
 class AuthLogin(BaseModel):
@@ -29,35 +29,35 @@ class UserResponse(BaseModel):
 
 
 class EmployeeCreate(BaseModel):
-    first_name: str
-    last_name: str
-    email: str
-    phone: str | None = None
+    first_name: str = Field(max_length=100)
+    last_name: str = Field(max_length=100)
+    email: str = Field(max_length=150)
+    phone: str | None = Field(default=None, max_length=20)
     date_of_birth: date | None = None
-    gender: str | None = None
+    gender: str | None = Field(default=None, max_length=20)
     department_id: int | None = None
-    designation: str | None = None
+    designation: str | None = Field(default=None, max_length=100)
     joining_date: date | None = None
-    employment_type: str | None = "Full-time"
+    employment_type: str | None = Field(default="Full-time", max_length=30)
 
 
 class EmployeeUpdate(BaseModel):
-    first_name: str | None = None
-    last_name: str | None = None
-    email: str | None = None
-    phone: str | None = None
+    first_name: str | None = Field(default=None, max_length=100)
+    last_name: str | None = Field(default=None, max_length=100)
+    email: str | None = Field(default=None, max_length=150)
+    phone: str | None = Field(default=None, max_length=20)
     date_of_birth: date | None = None
-    gender: str | None = None
+    gender: str | None = Field(default=None, max_length=20)
     department_id: int | None = None
-    designation: str | None = None
+    designation: str | None = Field(default=None, max_length=100)
     joining_date: date | None = None
-    employment_type: str | None = None
-    status: str | None = None
+    employment_type: str | None = Field(default=None, max_length=30)
+    status: str | None = Field(default=None, max_length=30)
 
 class EmployeeSelfUpdate(BaseModel):
-    phone: str | None = None
+    phone: str | None = Field(default=None, max_length=20)
     date_of_birth: date | None = None
-    gender: str | None = None
+    gender: str | None = Field(default=None, max_length=20)
 
 
 class EmployeeResponse(BaseModel):
@@ -79,11 +79,11 @@ class EmployeeResponse(BaseModel):
 
 
 class DepartmentCreate(BaseModel):
-    name: str
+    name: str = Field(max_length=100)
 
 
 class DepartmentUpdate(BaseModel):
-    name: str | None = None
+    name: str | None = Field(default=None, max_length=100)
 
 
 class DepartmentResponse(BaseModel):
@@ -97,8 +97,8 @@ class DepartmentResponse(BaseModel):
 
 
 class LeaveTypeCreate(BaseModel):
-    name: str
-    code: str
+    name: str = Field(max_length=100)
+    code: str = Field(max_length=20)
     annual_allowance: int = 0
     carry_forward: bool = False
     max_carry_forward: int = 0
@@ -124,12 +124,12 @@ class LeaveApplicationCreate(BaseModel):
     leave_type_id: int
     start_date: date
     end_date: date
-    reason: str
+    reason: str = Field(max_length=1000)
 
 
 class LeaveReview(BaseModel):
     decision: str
-    remarks: str | None = None
+    remarks: str | None = Field(default=None, max_length=500)
 
 
 class LeaveApplicationResponse(BaseModel):
@@ -156,7 +156,7 @@ class LeaveApplicationResponse(BaseModel):
     reviewer_name: str | None = None
 
 class LeaveTypeUpdate(BaseModel):
-    name: str | None = None
+    name: str | None = Field(default=None, max_length=100)
     annual_allowance: int | None = None
     carry_forward: bool | None = None
     max_carry_forward: int | None = None

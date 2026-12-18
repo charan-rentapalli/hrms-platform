@@ -14,6 +14,7 @@ import Directory from "./pages/employee/Directory";
 import Hiring from "./pages/admin/Hiring";
 import LeaveTypes from "./pages/admin/LeaveTypes";
 import ReportingLines from "./pages/admin/ReportingLines";
+import ImportEmployees from "./pages/admin/ImportEmployees";
 import { getLeaveReviewQueue } from "./services/LeaveApi";
 
 type AuthUser = {
@@ -780,6 +781,12 @@ if (currentUser.role.toLowerCase() !== "admin") {
           ⇅ <span>Reporting Lines</span>
         </div>
         <div
+          className={`nav-item ${activePage === "import-employees" ? "selected" : ""}`}
+          onClick={() => setActivePage("import-employees")}
+        >
+          ⇪ <span>Import Employees</span>
+        </div>
+        <div
           className={`nav-item ${activePage === "payroll" ? "selected" : ""}`}
           onClick={() => setActivePage("payroll")}
         >
@@ -837,6 +844,8 @@ if (currentUser.role.toLowerCase() !== "admin") {
   <LeaveTypes token={token!} />
 ) : activePage === "reporting-lines" ? (
   <ReportingLines token={token!} />
+) : activePage === "import-employees" ? (
+  <ImportEmployees token={token!} />
 ) : activePage === "leave-approvals" ? (
   <LeaveApprovals token={token!} />
 ) : activePage === "departments" ? (

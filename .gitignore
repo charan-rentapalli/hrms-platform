@@ -17,3 +17,7 @@ frontend/dist/
 
 # IDE
 .vscode/
+
+# Database backups (contain salaries and password hashes)
+backend/backups/
+backups/
